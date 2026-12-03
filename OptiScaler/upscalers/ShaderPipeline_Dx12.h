@@ -3,8 +3,11 @@
 #include <d3d12.h>
 #include <functional>
 #include <cstdint>
-#include <vector>
+#include <array>
+#include <iterator>
+#include <utility>
 #include <nvsdk_ngx.h>
+#include "ScopedNgxDimensionRestoration.h"
 
 inline ID3D12Resource* GetUpscalerResource_Dx12(NVSDK_NGX_Parameter* parameters, const char* name)
 {
@@ -39,7 +42,24 @@ struct ShaderPass_Dx12
     ID3D12Resource* outputBuffer = nullptr;
 };
 
-using ShaderPipeline_Dx12 = std::vector<ShaderPass_Dx12>;
+class ShaderPipeline_Dx12
+{
+    // Output scaling, sharpening, NR, magnifier and the final NR scheduling seam.
+    std::array<ShaderPass_Dx12, 5> _passes {};
+    size_t _count = 0;
+
+  public:
+    void push_back(ShaderPass_Dx12 pass)
+    {
+        _passes.at(_count) = std::move(pass); // A future sixth stage must not silently disappear.
+        ++_count;
+    }
+    auto begin() { return _passes.begin(); }
+    auto end() { return _passes.begin() + _count; }
+    ShaderPass_Dx12& front() { return _passes.front(); }
+    auto rbegin() { return std::make_reverse_iterator(end()); }
+    auto rend() { return std::make_reverse_iterator(begin()); }
+};
 
 inline ID3D12Resource* SetupShaderPipeline(ShaderPipeline_Dx12& pipeline, ID3D12Resource* output)
 {
@@ -67,6 +87,7 @@ inline bool DispatchShaderPipeline(ShaderPipeline_Dx12& pipeline)
 // Parameter restoration belongs to the upscaler call, regardless of which shader stages ran.
 class RestoreUpscalerResources_Dx12
 {
+    ScopedNgxDimensionRestoration _dimensions;
     NVSDK_NGX_Parameter* _parameters;
     ID3D12Resource* _color = nullptr;
     ID3D12Resource* _output = nullptr;
@@ -74,7 +95,8 @@ class RestoreUpscalerResources_Dx12
     bool _untypedOutput = false;
 
   public:
-    explicit RestoreUpscalerResources_Dx12(NVSDK_NGX_Parameter* parameters) : _parameters(parameters)
+    explicit RestoreUpscalerResources_Dx12(NVSDK_NGX_Parameter* parameters)
+        : _dimensions(parameters), _parameters(parameters)
     {
         parameters->Get(NVSDK_NGX_Parameter_Color, &_color);
         parameters->Get(NVSDK_NGX_Parameter_Output, &_output);

@@ -1,0 +1,583 @@
+﻿// Full production Before/After and context declarations are inserted by run.ps1.
+// Only GPU/COM/NGX, capture and ImGui boundaries are substituted. No GPU is used.
+#define NOMINMAX
+#include <d3d12.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "external/nvngx_dlss_sdk/nvsdk_ngx_defs.h"
+#include "OptiScaler/shaders/dlssnr/DlssNr_ActiveColor.h"
+#pragma warning(push)
+#pragma warning(disable : 4324) // Production shader constants are intentionally aligned/padded.
+#include "OptiScaler/shaders/dlssnr/DlssNr_Common.h"
+#pragma warning(pop)
+#include "OptiScaler/dlssnr/DlssNr_Upscaler.h"
+#include "DlssNr_Status.h"
+
+struct TestResource
+{
+    D3D12_RESOURCE_DESC desc {};
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    unsigned references = 1;
+    D3D12_RESOURCE_DESC GetDesc() const { return desc; }
+    void Release() { --references; }
+};
+struct TestDevice
+{
+    std::vector<std::unique_ptr<TestResource>> resources;
+    unsigned references = 1;
+    void Release() { --references; }
+    HRESULT CreateCommittedResource(const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC* desc,
+                                    D3D12_RESOURCE_STATES initial, std::nullptr_t, TestResource** out)
+    {
+        resources.push_back(std::make_unique<TestResource>(TestResource { *desc, initial }));
+        *out = resources.back().get();
+        return S_OK;
+    }
+};
+struct TestCommand
+{
+    TestDevice* device;
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    D3D12_COMMAND_LIST_TYPE GetType() const { return type; }
+    HRESULT GetDevice(TestDevice** out)
+    {
+        ++device->references;
+        *out = device;
+        return S_OK;
+    }
+};
+struct TestQueue
+{
+};
+#define ID3D12Resource TestResource
+#define ID3D12Device TestDevice
+#define ID3D12GraphicsCommandList TestCommand
+#define ID3D12CommandQueue TestQueue
+#undef IID_PPV_ARGS
+#define IID_PPV_ARGS(x) x
+#define LOG_INFO(...) ((void) 0)
+#define LOG_WARN(...) ((void) 0)
+
+struct NVSDK_NGX_Parameter
+{
+    std::map<std::string, unsigned> integers;
+    std::map<std::string, float> floats;
+    std::map<std::string, TestResource*> resources;
+    bool rrReadable = true;
+    int Get(const char* key, unsigned* result)
+    {
+        const auto found = integers.find(key);
+        if (found == integers.end())
+            return 1;
+        *result = found->second;
+        return 0;
+    }
+    int Get(const char* key, float* result)
+    {
+        const auto found = floats.find(key);
+        if (found == floats.end())
+            return 1;
+        *result = found->second;
+        return 0;
+    }
+};
+ID3D12Resource* GetUpscalerResource_Dx12(NVSDK_NGX_Parameter* p, const char* key)
+{
+    const auto found = p->resources.find(key);
+    return found == p->resources.end() ? nullptr : found->second;
+}
+template <class T> struct Option : std::optional<T>
+{
+    using std::optional<T>::operator=;
+    T value_or_default() const { return this->value_or(T {}); }
+};
+class Config
+{
+  public:
+    Option<int> DlssNrDebugView, DlssNrCompare, DlssNrDenoiseFirstStep, DlssNrDenoiseFirstKernel,
+        DlssNrDenoiseFirstEdit;
+    Option<bool> DlssNrShowSkinMask, RestoreComputeSignature, RestoreGraphicSignature, DlssNrDenoiseFirstShift;
+    Option<bool> DlssNrDenoiseFirstFlipJitter, DlssNrDenoiseFirstNeighbourhoodClamp, DlssNrDenoiseFirstFireflyGuard;
+    Option<D3D12_RESOURCE_STATES> ExposureResourceBarrier;
+    Option<float> DlssNrMaxRatio, DlssNrWorkingScale;
+    static Config* Instance()
+    {
+        static Config config;
+        return &config;
+    }
+};
+namespace D3D12Hooks
+{
+static bool restorable = true;
+bool CanRestoreRootSignature(ID3D12GraphicsCommandList*) { return restorable; }
+} // namespace D3D12Hooks
+struct ScopedNrStateEnvelope
+{
+    explicit ScopedNrStateEnvelope(ID3D12GraphicsCommandList*) {}
+};
+struct DlssNrGpuTime
+{
+    explicit DlssNrGpuTime(ID3D12Device*) {}
+    void Start(ID3D12GraphicsCommandList*) {}
+    void End(ID3D12GraphicsCommandList*) {}
+    std::optional<double> ReadGpuTime() const { return {}; }
+};
+namespace DlssNr
+{
+// @PRIVATE_TYPES@
+class PrivateUpscalerDx12
+{
+  public:
+    PrivateUpscalerCreateDx12 creation;
+    std::vector<PrivateUpscalerFrameDx12> evaluations;
+    inline static bool failInit = false, failEvaluate = false;
+    explicit PrivateUpscalerDx12(PrivateUpscaler) {}
+    bool Init(ID3D12Device*, ID3D12GraphicsCommandList*, const PrivateUpscalerCreateDx12& info)
+    {
+        creation = info;
+        return !failInit;
+    }
+    bool Evaluate(ID3D12GraphicsCommandList*, const PrivateUpscalerFrameDx12& frame)
+    {
+        for (const auto& input : { frame.color, frame.depth, frame.motion, frame.output })
+            if (!input.resource || input.resource->state != input.state)
+                throw std::runtime_error("private GPU boundary: incorrect resource arrival state");
+        if (frame.width > frame.color.resource->desc.Width || frame.height > frame.color.resource->desc.Height ||
+            frame.outputWidth > frame.output.resource->desc.Width ||
+            frame.outputHeight > frame.output.resource->desc.Height)
+            throw std::runtime_error("private GPU boundary: extent exceeds allocation");
+        evaluations.push_back(frame);
+        return !failEvaluate;
+    }
+    static PrivateRrInputsDx12 ReadRrInputs(NVSDK_NGX_Parameter* source, unsigned, unsigned)
+    {
+        PrivateRrInputsDx12 guides;
+        guides.valid = source->rrReadable;
+        return guides;
+    }
+    std::string Error() const { return "injected vendor failure"; }
+};
+struct PrivateFeatureCreation
+{
+    bool recorded = false, ready = true;
+    void Record(ID3D12GraphicsCommandList*) { recorded = true; }
+    bool Ready() const { return recorded && ready; }
+    bool Discarded() const { return false; }
+};
+struct GpuLifetime
+{
+    std::vector<std::function<void()>> retired;
+    bool complete = false;
+    ~GpuLifetime()
+    {
+        for (auto& callback : retired)
+            callback();
+    }
+    void Record(ID3D12GraphicsCommandList*) {}
+    void BeginGeneration() {}
+    void Retire(std::function<void()> callback) { retired.push_back(std::move(callback)); }
+    void Collect()
+    {
+        if (complete)
+        {
+            for (auto& callback : retired)
+                callback();
+            retired.clear();
+        }
+    }
+};
+struct InputStates_Dx12
+{
+    D3D12_RESOURCE_STATES color, depth, motion;
+};
+InputStates_Dx12 ResolveInputStates_Dx12(bool)
+{
+    return { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+}
+void CopyActiveColor(ID3D12GraphicsCommandList*, ID3D12Resource* output, ID3D12Resource* input, ColorExtent extent);
+bool FormatCanHoldLinearHdr(DXGI_FORMAT) { return true; }
+static StatusSnapshot published;
+void PublishStatus(const void*, Backend, const StatusSnapshot& status) { published = status; }
+StatusSnapshot ReadStatus(Backend) { return published; }
+static unsigned retryRequests = 0;
+void RetryAfterFailure() { ++retryRequests; }
+std::string DenoiseFirstStatus() { return "private status"; }
+} // namespace DlssNr
+
+struct CopyTrace
+{
+    ID3D12Resource *output, *input;
+    DlssNr::ColorExtent extent;
+};
+static std::vector<CopyTrace> copies;
+void DlssNr::CopyActiveColor(ID3D12GraphicsCommandList*, ID3D12Resource* output, ID3D12Resource* input,
+                             ColorExtent extent)
+{
+    if (!output || !input || output->state != D3D12_RESOURCE_STATE_COPY_DEST ||
+        input->state != D3D12_RESOURCE_STATE_COPY_SOURCE || extent.width > output->desc.Width ||
+        extent.height > output->desc.Height || extent.width > input->desc.Width || extent.height > input->desc.Height)
+        throw std::runtime_error("copy boundary: invalid state or extent");
+    copies.push_back({ output, input, extent });
+}
+struct DlssNr_Dx12
+{
+    struct DenoiseFirstHandoff
+    {
+        ID3D12Resource* color = nullptr;
+        bool replaceOutput = false, zeroJitter = false, modelEvaluated = false, modelAttempted = false;
+    };
+    struct State
+    {
+        // @CONTEXT@
+        DenoiseFirstContext denoiseFirst { *this };
+        struct Nr
+        {
+            unsigned successfulDispatches = 0;
+            bool reset = false, failed = false, spatialFallback = false, spatialActive = false;
+            bool outputNativeFailed = false;
+            const char* reason = "";
+            std::string spatialFallbackReason;
+            struct
+            {
+                bool requested = false, active = false;
+                std::string reason;
+                unsigned ordinaryW = 0, ordinaryH = 0, modelW = 0, modelH = 0;
+            } spatialLayout;
+        } nr;
+        struct Shader
+        {
+            bool DispatchPass(ID3D12GraphicsCommandList*, const DlssNrConstants&, ID3D12Resource*, ID3D12Resource*,
+                              ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)
+            {
+                return true;
+            }
+            bool DispatchDenoiseFirstPass(ID3D12GraphicsCommandList*, const DlssNrConstants&, ID3D12Resource*,
+                                          ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)
+            {
+                return true;
+            }
+        } shader;
+        struct Capture
+        {
+            std::ostringstream metadata;
+            void Copy(ID3D12GraphicsCommandList*, ID3D12Device*, const char*, ID3D12Resource*, D3D12_RESOURCE_STATES) {}
+        };
+        std::unique_ptr<Capture> pipelineCapture;
+        DlssNr::GpuLifetime lifetime;
+        std::vector<DlssNrFrameInfo> nrFrames;
+        bool modelRunning = true;
+        std::string enlargementStatus;
+        std::optional<double> lastGpuTime;
+        unsigned long long frames = 0;
+        ID3D12Resource* GetResource(NVSDK_NGX_Parameter* p, const char* key, const char* fallback)
+        {
+            auto* resource = GetUpscalerResource_Dx12(p, key);
+            return resource ? resource : GetUpscalerResource_Dx12(p, fallback);
+        }
+        ID3D12Resource* CreateScratch(ID3D12Device* device, DXGI_FORMAT format, unsigned w, unsigned h,
+                                      D3D12_RESOURCE_STATES initial = D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        {
+            D3D12_RESOURCE_DESC desc {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = w;
+            desc.Height = h;
+            desc.Format = format;
+            desc.DepthOrArraySize = desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            ID3D12Resource* resource = nullptr;
+            device->CreateCommittedResource(nullptr, D3D12_HEAP_FLAG_NONE, &desc, initial, nullptr, &resource);
+            return resource;
+        }
+        void Barrier(ID3D12GraphicsCommandList*, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                     D3D12_RESOURCE_STATES after)
+        {
+            if (!resource || resource->state != before)
+                throw std::runtime_error("barrier boundary: incorrect before state");
+            resource->state = after;
+        }
+        void Run(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*,
+                 const DlssNrFrameInfo& frame, ID3D12CommandQueue*, bool* evaluated)
+        {
+            nrFrames.push_back(frame);
+            ++nr.successfulDispatches;
+            *evaluated = true;
+        }
+        void Publish();
+    };
+};
+// @HELPERS@
+// @METHODS@
+
+namespace ImGui
+{
+static unsigned buttons = 0;
+static bool click = false;
+void TextWrapped(const char*, const char*) {}
+bool SmallButton(const char*)
+{
+    ++buttons;
+    return click;
+}
+} // namespace ImGui
+void DrawDenoiseStatus()
+{
+    using DlssNr::Backend;
+    using DlssNr::ReadStatus;
+    // @MENU@
+}
+
+struct Fixture
+{
+    TestDevice device;
+    TestCommand command { &device };
+    NVSDK_NGX_Parameter params;
+    TestResource color, output, depth, motion;
+    DlssNr_Dx12::State state;
+    unsigned epoch = 0;
+    explicit Fixture(bool padded = false)
+    {
+        *Config::Instance() = {};
+        Config::Instance()->DlssNrDenoiseFirstStep = 1;
+        Config::Instance()->DlssNrWorkingScale = 1.0f;
+        DlssNr::PrivateUpscalerDx12::failInit = DlssNr::PrivateUpscalerDx12::failEvaluate = false;
+        D3D12Hooks::restorable = true;
+        auto texture = [](unsigned w, unsigned h)
+        {
+            D3D12_RESOURCE_DESC desc {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = w;
+            desc.Height = h;
+            desc.DepthOrArraySize = desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            return desc;
+        };
+        color.desc = texture(padded ? 2048 : 1920, padded ? 1152 : 1080);
+        depth.desc = motion.desc = texture(1920, 1080);
+        output.desc = texture(padded ? 4096 : 3840, padded ? 2304 : 2160);
+        output.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        params.integers = { { NVSDK_NGX_Parameter_Width, 1920 },
+                            { NVSDK_NGX_Parameter_Height, 1080 },
+                            { NVSDK_NGX_Parameter_OutWidth, 3840 },
+                            { NVSDK_NGX_Parameter_OutHeight, 2160 } };
+        params.resources = { { NVSDK_NGX_Parameter_Color, &color },
+                             { NVSDK_NGX_Parameter_Output, &output },
+                             { NVSDK_NGX_Parameter_Depth, &depth },
+                             { NVSDK_NGX_Parameter_MotionVectors, &motion } };
+    }
+    DlssNr_Dx12::DenoiseFirstHandoff Frame(int step = 1, bool gameSucceeded = true)
+    {
+        Config::Instance()->DlssNrDenoiseFirstStep = step;
+        auto handoff =
+            state.denoiseFirst.Before(&command, &params, NVSDK_NGX_DLSS_Feature_Flags_MVLowRes, ++epoch, nullptr, true);
+        // The game evaluation itself is external; After and its state restoration are production.
+        state.denoiseFirst.After(&command, &params, &output, gameSucceeded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        state.Publish();
+        return handoff;
+    }
+    bool Start(int step = 1)
+    {
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            const auto handoff = Frame(step);
+            if (handoff.modelEvaluated && (handoff.color || handoff.replaceOutput))
+                return true;
+        }
+        return false;
+    }
+};
+static unsigned checks = 0, failures = 0;
+void Check(bool condition, const char* label)
+{
+    ++checks;
+    failures += !condition;
+    std::printf("%s %s\n", condition ? "PASS" : "FAIL", label);
+}
+void History()
+{
+    Fixture fixture;
+    Check(fixture.Start(), "private route finishes creation warmup");
+    auto& g = *fixture.state.denoiseFirst.current;
+    Check(g.enlarger->evaluations.back().reset, "initial private history reset");
+    fixture.Frame();
+    Check(!g.enlarger->evaluations.back().reset && !g.denoiser->evaluations.back().reset,
+          "stable private and denoiser histories retained");
+    for (const int other : { 0, 2 })
+    {
+        for (unsigned i = 0; i < 8; ++i)
+            fixture.Frame(other);
+        fixture.Frame();
+        Check(g.enlarger->evaluations.back().reset,
+              other == 0 ? "private SR reentry resets after step0 gap" : "private SR reentry resets after step2 gap");
+        Check(!g.denoiser->evaluations.back().reset, "private reentry keeps consecutive 1:1 history");
+        fixture.Frame();
+        Check(!g.enlarger->evaluations.back().reset, "reentry resets private history only once");
+    }
+    fixture.params.integers[NVSDK_NGX_Parameter_Reset] = 1;
+    fixture.Frame();
+    Check(g.enlarger->evaluations.back().reset && g.denoiser->evaluations.back().reset,
+          "caller reset reaches both features");
+    fixture.params.integers[NVSDK_NGX_Parameter_Reset] = 0;
+    fixture.Frame(1, false);
+    fixture.Frame();
+    Check(g.enlarger->evaluations.back().reset && g.denoiser->evaluations.back().reset,
+          "failed normal game evaluate resets both histories");
+    fixture.Frame();
+    Config::Instance()->DlssNrDebugView = 1;
+    fixture.Frame();
+    Config::Instance()->DlssNrDebugView = 0;
+    fixture.Frame();
+    Check(g.enlarger->evaluations.back().reset, "inactive recording gap resets private history");
+}
+void InputDimensions()
+{
+    for (int kind : { 0, 1, 2, 3 })
+    {
+        Fixture fixture(true);
+        if (kind != 0)
+        {
+            fixture.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width] = kind == 2 ? 1600 : 0;
+            fixture.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height] = kind == 2 ? 900 : 0;
+            if (kind == 3)
+                fixture.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width] = 1600;
+        }
+        Check(fixture.Start(), "padded input route admitted");
+        const auto* g = fixture.state.denoiseFirst.current.get();
+        Check(g && g->w == (kind == 2 ? 1600u : 1920u) && g->h == (kind == 2 ? 900u : 1080u),
+              kind == 0   ? "missing subrect uses creation input"
+              : kind == 1 ? "zero subrect uses creation input"
+              : kind == 2 ? "positive subrect overrides creation input"
+                          : "partially zero subrect falls back jointly");
+        Check(g && !fixture.state.nrFrames.empty() && g->denoiser->creation.width == g->w &&
+                  fixture.state.nrFrames.back().RenderSubrectWidth == g->w,
+              "resolved input propagated to private create and NR");
+    }
+    Fixture absent(true);
+    absent.params.integers.clear();
+    Check(absent.Start() && absent.state.denoiseFirst.current->w == 2048,
+          "missing creation dimensions retain allocation fallback");
+    Fixture partial(true);
+    partial.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width] = 1600;
+    partial.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height] = 0;
+    partial.params.integers.erase(NVSDK_NGX_Parameter_Width);
+    Check(partial.Start() && partial.state.denoiseFirst.current->w == 1600 &&
+              partial.state.denoiseFirst.current->h == 1080,
+          "failed fallback Get preserves known subrect width like ordinary NR");
+    Fixture partialHeight(true);
+    partialHeight.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width] = 0;
+    partialHeight.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height] = 900;
+    partialHeight.params.integers.erase(NVSDK_NGX_Parameter_Height);
+    Check(partialHeight.Start() && partialHeight.state.denoiseFirst.current->w == 1920 &&
+              partialHeight.state.denoiseFirst.current->h == 900,
+          "failed fallback Get preserves known subrect height like ordinary NR");
+    Fixture unresolved(true);
+    unresolved.params.integers.clear();
+    unresolved.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width] = 1600;
+    Check(!unresolved.Frame().modelAttempted && !unresolved.state.denoiseFirst.current,
+          "unresolved partial input extent does not silently admit padding");
+    Fixture oversized;
+    oversized.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width] = 4096;
+    oversized.params.integers[NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height] = 1080;
+    const auto rejected = oversized.Frame();
+    Check(!rejected.modelAttempted && !oversized.state.denoiseFirst.current,
+          "oversized input declines before allocation");
+    Fixture offset;
+    offset.params.integers[NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X] = 1;
+    Check(!offset.Frame().modelAttempted && !offset.state.denoiseFirst.current, "nonzero output origin still declined");
+    Fixture multisample;
+    multisample.output.desc.SampleDesc.Count = 2;
+    Check(!multisample.Frame().modelAttempted && !multisample.state.denoiseFirst.current,
+          "multisample output still declined");
+}
+void OutputDimensions()
+{
+    Fixture fixture(true);
+    Check(fixture.Start(), "padded output route running");
+    auto& g = *fixture.state.denoiseFirst.current;
+    Check(g.outW == 3840 && g.outH == 2160 && g.enlarger->creation.outputWidth == 3840 &&
+              g.enlarger->evaluations.back().outputHeight == 2160 && fixture.state.nrFrames.back().OutputWidth == 3840,
+          "logical output dimensions propagated to generation SR and NR");
+    Check(copies.back().output == &fixture.output && copies.back().extent.width == 3840 &&
+              copies.back().extent.height == 2160,
+          "After copies only logical output rectangle");
+    auto* old = fixture.state.denoiseFirst.current.get();
+    fixture.params.integers[NVSDK_NGX_Parameter_OutWidth] = 3200;
+    fixture.params.integers[NVSDK_NGX_Parameter_OutHeight] = 1800;
+    Check(fixture.Start(), "active output resize finishes warmup");
+    Check(fixture.state.denoiseFirst.current.get() != old && fixture.state.denoiseFirst.retiredCount == 1 &&
+              fixture.state.denoiseFirst.current->outW == 3200 && fixture.state.denoiseFirst.current->outH == 1800,
+          "logical output resize retires generation despite unchanged backing");
+    Check(old->enlarger->creation.outputWidth == 3840, "in-flight old generation preserved");
+    fixture.state.denoiseFirst.lifetime.complete = true;
+    fixture.state.denoiseFirst.lifetime.Collect();
+    Check(fixture.state.denoiseFirst.retiredCount == 0, "retired output generation collected after completion");
+    Fixture missing(true);
+    missing.params.integers.erase(NVSDK_NGX_Parameter_OutWidth);
+    missing.params.integers.erase(NVSDK_NGX_Parameter_OutHeight);
+    Check(missing.Start() && missing.state.denoiseFirst.current->outW == 4096 &&
+              missing.state.denoiseFirst.current->outH == 2304,
+          "missing logical output pair falls back to backing");
+    Fixture zero(true);
+    zero.params.integers[NVSDK_NGX_Parameter_OutWidth] = 0;
+    Check(zero.Start() && zero.state.denoiseFirst.current->outW == 4096 &&
+              zero.state.denoiseFirst.current->outH == 2304,
+          "partially zero logical output pair uses backing jointly");
+    Fixture invalid;
+    invalid.params.integers[NVSDK_NGX_Parameter_OutWidth] = 4096;
+    Check(!invalid.Frame().modelAttempted && !invalid.state.denoiseFirst.current,
+          "oversized logical output declines before allocation");
+    Fixture smaller;
+    smaller.params.integers[NVSDK_NGX_Parameter_OutWidth] = 1280;
+    smaller.params.integers[NVSDK_NGX_Parameter_OutHeight] = 720;
+    Check(!smaller.Frame().modelAttempted && !smaller.state.denoiseFirst.current,
+          "logical output below active input declined");
+}
+void Recovery()
+{
+    Fixture fixture;
+    DlssNr::PrivateUpscalerDx12::failInit = true;
+    fixture.Frame();
+    Check(fixture.state.denoiseFirst.current && fixture.state.denoiseFirst.current->failed,
+          "private vendor creation failure parks generation");
+    Check(DlssNr::published.running, "ordinary NR remains reported healthy after private failure");
+    ImGui::buttons = DlssNr::retryRequests = 0;
+    ImGui::click = true;
+    DrawDenoiseStatus();
+    Check(ImGui::buttons == 1 && DlssNr::retryRequests == 1,
+          "failed private route exposes Retry despite healthy ordinary NR");
+    DlssNr::PrivateUpscalerDx12::failInit = false;
+    fixture.Frame();
+    Check(fixture.state.denoiseFirst.current->denoiser->evaluations.empty(),
+          "private failure remains latched without explicit retry");
+    // Existing production ReleaseResources is what the consumed global Retry calls.
+    fixture.state.denoiseFirst.ReleaseResources();
+    fixture.state.Publish();
+    ImGui::buttons = DlssNr::retryRequests = 0;
+    DrawDenoiseStatus();
+    Check(ImGui::buttons == 0 && DlssNr::retryRequests == 0, "private Retry disappears after retirement");
+    Check(fixture.Start(), "private route recreated after explicit retry retirement");
+    ImGui::buttons = 0;
+    DrawDenoiseStatus();
+    Check(ImGui::buttons == 0, "healthy private route has no spurious Retry");
+}
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    History();
+    InputDimensions();
+    OutputDimensions();
+    Recovery();
+    std::printf("%u checks, %u failures; CPU boundaries only\n", checks, failures);
+    return failures ? 1 : 0;
+}

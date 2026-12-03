@@ -1,6 +1,8 @@
 ﻿#include "pch.h"
+#include <dlssnr/DlssNr_OwnNr.h>
 #include <dlssnr/DlssNr_StreamlinePicture.h>
 #include "DlssNr_Dx12_State.h"
+#include <misc/IdentifyGpu.h>
 #include <atomic>
 #include <list>
 #include "precompile/DlssNr_Shader.h"
@@ -9,12 +11,21 @@
 #include "precompile/dlssnr_spatial_Shader.h"
 #include "precompile/dlssnr_spatial_guides_Shader.h"
 #include "precompile/dlssnr_denoise_first_Shader.h"
+#include "precompile/dlssnr_detail_reuse_Shader.h"
+#include "precompile/dlssnr_superior_low_Shader.h"
+#include "precompile/dlssnr_superior_Shader.h"
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+#include "precompile/dlssnr_lighting_Shader.h"
+#endif
 
 namespace
 {
 std::recursive_mutex nrOwnersMutex;
 std::vector<DlssNr_Dx12*> nrOwners;
 std::atomic_uint nrCaptureOutstanding { 0 };
+std::atomic<uint64_t> dx11PresentationGeneration { 1 };
+std::atomic<uint64_t> dx11PresentBoundary { 0 };
+std::atomic_bool dx11FinishedBridgeSeen { false };
 // Only unresolved work at process teardown is intentionally retained. During the session
 // retired owners stay registered for submission/reset callbacks until they can be reclaimed.
 auto& RetiredNrOwners()
@@ -156,14 +167,62 @@ bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssN
 {
     std::lock_guard ownersLock(nrOwnersMutex);
     std::lock_guard stateLock(_state->mutex);
+    if (InConstants.Mode == DlssNrMode_SuperiorLow)
+    {
+        if (!_superiorLowPipelineState &&
+            !CreateComputePipeline(_device, &_superiorLowPipelineState, dlssnr_superior_low_cso,
+                                   sizeof(dlssnr_superior_low_cso), nullptr))
+            return false;
+        return DispatchCompute(InCmdList, InConstants, _superiorLowPipelineState, InSource, InModel, InOriginal,
+                               InMotion, InPrevEdit, OutTarget, OutKeep, immutableSlot);
+    }
+    if (InConstants.Mode == DlssNrMode_SuperiorCarrier || InConstants.Mode == DlssNrMode_SuperiorDecode ||
+        (InConstants.Mode == DlssNrMode_Resolve && DlssNr::Superior::Enabled(InConstants.Transfer)))
+    {
+        if (!_superiorPipelineState && !CreateComputePipeline(_device, &_superiorPipelineState, dlssnr_superior_cso,
+                                                              sizeof(dlssnr_superior_cso), nullptr))
+            return false;
+        return DispatchCompute(InCmdList, InConstants, _superiorPipelineState, InSource, InModel, InOriginal, InMotion,
+                               InPrevEdit, OutTarget, OutKeep, immutableSlot);
+    }
     return DispatchCompute(InCmdList, InConstants, _pipelineState, InSource, InModel, InOriginal, InMotion, InPrevEdit,
                            OutTarget, OutKeep, immutableSlot);
+}
+
+bool DlssNr_Dx12::UploadConstants(uint32_t slot, const DlssNrConstants& InConstants)
+{
+    // Acquire grants exclusive writes to this slot; immutable/replayable slots never reach here.
+    // Map lazily so an initial mapping failure can retry without publishing an immutable slot.
+    if (!_mappedConstants[slot])
+    {
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange { 0, 0 };
+        const auto result = _constantBuffers[slot]->Map(0, &readRange, &mapped);
+        if (result != S_OK)
+        {
+            if (result == DXGI_ERROR_DEVICE_REMOVED)
+                Util::GetDeviceRemovedReason(_device);
+            return false;
+        }
+        if (!mapped)
+        {
+            _constantBuffers[slot]->Unmap(0, nullptr);
+            return false;
+        }
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC view { _constantBuffers[slot]->GetGPUVirtualAddress(),
+                                                     sizeof(DlssNrConstants) };
+        _device->CreateConstantBufferView(&view, _frameHeaps[slot].GetCbvCPU(0));
+        _mappedConstants[slot] = mapped;
+    }
+    std::memcpy(_mappedConstants[slot], &InConstants, sizeof(InConstants));
+    return true;
 }
 
 bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
                                   ID3D12PipelineState* pipeline, ID3D12Resource* InSource, ID3D12Resource* InModel,
                                   ID3D12Resource* InOriginal, ID3D12Resource* InMotion, ID3D12Resource* InPrevEdit,
-                                  ID3D12Resource* OutTarget, ID3D12Resource* OutKeep, uint32_t* immutableSlot)
+                                  ID3D12Resource* OutTarget, ID3D12Resource* OutKeep, uint32_t* immutableSlot,
+                                  unsigned overrideWidth, unsigned overrideHeight, bool prepareOnly)
 {
     _state->lifetime.Record(InCmdList);
     if (!_init || !pipeline || !InCmdList || !_device || !InSource || !OutTarget)
@@ -193,8 +252,24 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
         for (uint32_t i = 0; i < kSrvCount; ++i)
         {
             // Copied depth guides already use an SRV format; the upstream translator maps it back to a DSV.
-            const bool translate = srvs[i]->GetDesc().Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-            CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i), DXGI_FORMAT_UNKNOWN, translate);
+            const auto desc = srvs[i]->GetDesc();
+            const bool translate = desc.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
+                desc.MipLevels > 1)
+            {
+                // Keep the generic helper's validation when narrowing this view to mip zero.
+                if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)
+                    throw std::runtime_error("Can't have D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE");
+                // The NR shaders read only mip 0; other game-owned mips can be in different states.
+                D3D12_SHADER_RESOURCE_VIEW_DESC view {};
+                view.Format = translate ? TranslateTypelessFormats(desc.Format) : desc.Format;
+                view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                view.Texture2D.MipLevels = 1;
+                _device->CreateShaderResourceView(srvs[i], &view, currentHeap.GetSrvCPU(i));
+            }
+            else
+                CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i), DXGI_FORMAT_UNKNOWN, translate);
         }
 
         ID3D12Resource* const uavs[kUavCount] = {
@@ -205,7 +280,7 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
         for (uint32_t i = 0; i < kUavCount; ++i)
             CreateUnorderedAccessView(_device, uavs[i], currentHeap.GetUavCPU(i), 0);
 
-        if (!CreateConstantsBuffer(_device, _constantBuffers[slot], InConstants, currentHeap.GetCbvCPU(0)))
+        if (!UploadConstants(slot, InConstants))
         {
             LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
             return false;
@@ -217,6 +292,9 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
             return false;
     }
 
+    if (prepareOnly)
+        return true; // Allocate/freeze both private lighting passes before encoding any new GPU work.
+
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
     InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
     InCmdList->SetComputeRootSignature(_rootSignature);
@@ -225,10 +303,12 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
 
     // Sized from the constants rather than from a resource, because the pass that shrinks the proxy
     // writes fewer pixels than its source has.
-    const UINT dispatchWidth = InConstants.Mode == DlssNrMode_Meter
+    const UINT dispatchWidth = overrideWidth ? (overrideWidth + _numThreadsX - 1) / _numThreadsX
+                               : InConstants.Mode == DlssNrMode_Meter
                                    ? InConstants.Width
                                    : (InConstants.Width + _numThreadsX - 1) / _numThreadsX;
-    const UINT dispatchHeight = InConstants.Mode == DlssNrMode_Meter
+    const UINT dispatchHeight = overrideHeight ? (overrideHeight + _numThreadsY - 1) / _numThreadsY
+                                : InConstants.Mode == DlssNrMode_Meter
                                     ? InConstants.Height
                                     : (InConstants.Height + _numThreadsY - 1) / _numThreadsY;
     InCmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
@@ -273,7 +353,11 @@ bool DlssNr_Dx12::ReadyToDestroy()
     if (!_state->retiredEnlargers.empty() || (_state->enlarger && !_state->enlarger->lifetime.Idle()))
         return false;
     if (!_state->lifetime.Idle() || !_state->deferredSr.lifetime.Idle() || !_state->denoiseFirst.lifetime.Idle() ||
-        !_descriptorSlots.Idle())
+        !_descriptorSlots.Idle()
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+        || !_state->lighting.history.Idle()
+#endif
+    )
         return false;
     if ((_state->deferredSr.current && !_state->deferredSr.current->creation.Idle()) ||
         !_state->deferredSr.retiredGenerations.empty() || !_state->denoiseFirst.retiredGenerations.empty())
@@ -294,7 +378,11 @@ void DlssNr_Dx12::FinishSubmitted()
 {
     std::lock_guard lock(_state->mutex);
     _descriptorSlots.FinishSubmitted();
+    _state->reuse.producer.FinishSubmitted();
     _state->lifetime.FinishSubmitted();
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    _state->lighting.history.FinishSubmitted();
+#endif
     if (_state->deferredSr.current)
         _state->deferredSr.current->creation.FinishSubmitted();
     for (auto* old : _state->deferredSr.retiredGenerations)
@@ -352,14 +440,22 @@ DlssNr_Dx12::~DlssNr_Dx12()
         return;
     }
     _state.reset();
+    SAFE_RELEASE(_detailReusePipelineState);
+    SAFE_RELEASE(_lightingPipelineState);
     for (auto& heap : _frameHeaps)
         heap.ReleaseHeaps();
     if (_finishedColorPipelineState)
         _finishedColorPipelineState->Release();
-    for (auto& buffer : _constantBuffers)
+    for (uint32_t i = 0; i < DLSSNR_NUM_OF_HEAPS; ++i)
     {
+        auto*& buffer = _constantBuffers[i];
         if (buffer != nullptr)
         {
+            if (_mappedConstants[i])
+            {
+                buffer->Unmap(0, nullptr);
+                _mappedConstants[i] = nullptr;
+            }
             buffer->Release();
             buffer = nullptr;
         }
@@ -369,6 +465,16 @@ DlssNr_Dx12::~DlssNr_Dx12()
     {
         _residualPipelineState->Release();
         _residualPipelineState = nullptr;
+    }
+    if (_superiorLowPipelineState != nullptr)
+    {
+        _superiorLowPipelineState->Release();
+        _superiorLowPipelineState = nullptr;
+    }
+    if (_superiorPipelineState != nullptr)
+    {
+        _superiorPipelineState->Release();
+        _superiorPipelineState = nullptr;
     }
     if (_spatialPipelineState != nullptr)
     {
@@ -465,6 +571,64 @@ bool DlssNr_Dx12::SpatialReady()
         CreateComputePipeline(_device, &_spatialGuidesPipelineState, dlssnr_spatial_guides_cso,
                               sizeof(dlssnr_spatial_guides_cso), nullptr);
     return _spatialPipelineState != nullptr && _spatialGuidesPipelineState != nullptr;
+}
+
+bool DlssNr_Dx12::DetailReuseReady()
+{
+    std::lock_guard ownersLock(nrOwnersMutex);
+    std::lock_guard stateLock(_state->mutex);
+    if (_init && !_detailReusePipelineState)
+        CreateComputePipeline(_device, &_detailReusePipelineState, dlssnr_detail_reuse_cso,
+                              sizeof(dlssnr_detail_reuse_cso), nullptr);
+    return _init && _detailReusePipelineState;
+}
+
+bool DlssNr_Dx12::LightingReady()
+{
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    std::lock_guard ownersLock(nrOwnersMutex);
+    std::lock_guard stateLock(_state->mutex);
+    if (_init && !_lightingPipelineState)
+        CreateComputePipeline(_device, &_lightingPipelineState, dlssnr_lighting_cso, sizeof(dlssnr_lighting_cso),
+                              nullptr);
+    return _init && _lightingPipelineState;
+#else
+    return false;
+#endif
+}
+
+bool DlssNr_Dx12::DispatchLighting(ID3D12GraphicsCommandList* cmd, const DlssNrLightingConstants& constants,
+                                   ID3D12Resource* input, ID3D12Resource* source, ID3D12Resource* depth,
+                                   ID3D12Resource* motion, ID3D12Resource* history, ID3D12Resource* target,
+                                   uint32_t* immutableSlot, bool prepareOnly)
+{
+    static_assert(sizeof(constants) == sizeof(DlssNrConstants));
+    DlssNrConstants bytes {};
+    std::memcpy(&bytes, &constants, sizeof(bytes));
+    std::lock_guard ownersLock(nrOwnersMutex);
+    std::lock_guard stateLock(_state->mutex);
+    // u0 is always an HDR float4 view; u1 is always the compact R32 scalar payload.
+    // Extraction only writes u1; application only writes u0. Keep both views correctly typed.
+    return DispatchCompute(cmd, bytes, _lightingPipelineState, input, source, depth, motion, history,
+                           constants.Mode == 0 ? input : target, constants.Mode == 0 ? target : history, immutableSlot,
+                           constants.Mode == 0 ? constants.GridWidth : constants.Width,
+                           constants.Mode == 0 ? constants.GridHeight : constants.Height, prepareOnly);
+}
+
+bool DlssNr_Dx12::DispatchDetailReuse(ID3D12GraphicsCommandList* cmd, const DlssNrDetailReuseConstants& constants,
+                                      ID3D12Resource* input, ID3D12Resource* answer, ID3D12Resource* history,
+                                      ID3D12Resource* motion, ID3D12Resource* depth, ID3D12Resource* target,
+                                      ID3D12Resource* secondary)
+{
+    static_assert(sizeof(constants) == sizeof(DlssNrConstants));
+    DlssNrConstants bytes {};
+    std::memcpy(&bytes, &constants, sizeof(bytes));
+    std::lock_guard ownersLock(nrOwnersMutex);
+    std::lock_guard stateLock(_state->mutex);
+    const bool compose = constants.Mode == DlssNrDetailReuse_Compose;
+    return DispatchCompute(cmd, bytes, _detailReusePipelineState, input, answer, history, motion, depth, target,
+                           secondary, nullptr, compose ? constants.MotionWidth : constants.WorkWidth,
+                           compose ? constants.MotionHeight : constants.WorkHeight);
 }
 
 bool DlssNr_Dx12::DispatchSpatial(ID3D12GraphicsCommandList* cmd, const DlssNr::Spatial::Constants& constants,
@@ -574,10 +738,38 @@ void DlssNr_Dx12::ReportPipelineSkip(const char* reason)
         return;
     std::lock_guard ownersLock(nrOwnersMutex);
     std::lock_guard stateLock(_state->mutex);
+    ResetAbortedInputHistory();
     _state->ReportSkipOnce(reason);
     if (_state->nr.reason == nullptr || _state->nr.reason[0] == '\0')
         _state->nr.reason = reason;
     _state->Publish();
+}
+
+bool DlssNr_Dx12::State::CanReadSeparateColor(ID3D12Resource* colour, ID3D12Resource* output,
+                                              const DlssNrFrameInfo& frame) const
+{
+    const auto& cfg = *Config::Instance();
+    if (!colour || !output || colour == output || !frame.ResolvedPostSrColor || frame.BeforeUpscale ||
+        frame.FinishedPicture || frame.IndependentCommands || cfg.DlssNrPasses.value_or_default() != 1 ||
+        cfg.DlssNrHoldFrame.value_or_default() || cfg.DlssNrDenoiseFirst.value_or_default() ||
+        cfg.DlssNrDeferredDlss.value_or_default() || cfg.DlssNrResidualAcrossRr.value_or_default() ||
+        cfg.DlssNrDetailReuse.value_or_default() || cfg.DlssNrFinishedPicture.value_or_default() ||
+        cfg.DlssNrSpatialCompression.value_or_default())
+        return false;
+    const auto source = colour->GetDesc(), target = output->GetDesc();
+    if (source.Width != target.Width || source.Height != target.Height || source.Format != target.Format ||
+        (target.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && target.Format != DXGI_FORMAT_R32G32B32A32_FLOAT) ||
+        source.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        target.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || source.DepthOrArraySize != 1 ||
+        target.DepthOrArraySize != 1 || source.SampleDesc.Count != 1 || target.SampleDesc.Count != 1 ||
+        source.MipLevels != 1 || target.MipLevels != 1 ||
+        (source.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+        (target.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
+        (target.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)
+        return false;
+    const auto active = DlssNr::PostSrColorExtent(target, frame.OutputWidth, frame.OutputHeight,
+                                                  { frame.ActiveColorWidth, frame.ActiveColorHeight });
+    return active && active->width == target.Width && active->height == target.Height;
 }
 
 bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* colour, ID3D12Resource* depth,
@@ -593,6 +785,18 @@ bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* colou
         State& s;
         ~Publish() { s.Publish(); }
     } publish { *_state };
+    // Only a missed model input breaks its motion/history predecessor. A successful
+    // evaluation advances history even when later composition fails; valid reuse also counts.
+    struct ResetSkippedHistory
+    {
+        DlssNr_Dx12& shader;
+        bool advanced = false;
+        ~ResetSkippedHistory()
+        {
+            if (!advanced)
+                shader.ResetAbortedInputHistory();
+        }
+    } history { *this };
     if (!_init || !cmd || !colour || !depth || !motion || !output)
         return false;
     auto info = frame;
@@ -602,10 +806,20 @@ bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* colou
         info.RenderSubrectWidth = info.Width;
     if (!info.RenderSubrectHeight)
         info.RenderSubrectHeight = info.Height;
-    if (colour != output)
+    // Keep the upscaler's existing private destination. Reading it directly avoids
+    // prefill without changing producer/guide aliasing or any model/shader work.
+    const bool separateColor = _state->CanReadSeparateColor(colour, output, info);
+    if (colour != output && !separateColor)
     {
         const auto source = colour->GetDesc(), target = output->GetDesc();
         if (source.Width != target.Width || source.Height != target.Height || source.Format != target.Format)
+            return false;
+        const auto copyExtent =
+            info.BeforeUpscale
+                ? std::optional<DlssNr::ColorExtent> { DlssNr::ColorExtent { (unsigned) target.Width, target.Height } }
+                : DlssNr::PostSrColorExtent(target, info.OutputWidth, info.OutputHeight,
+                                            { info.ActiveColorWidth, info.ActiveColorHeight });
+        if (!copyExtent)
             return false;
         const auto transitionColor = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
         {
@@ -616,13 +830,17 @@ bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* colou
         };
         transitionColor(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
         _state->Barrier(cmd, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        DlssNr::CopyActiveColor(cmd, output, colour, { (unsigned) target.Width, target.Height });
+        DlssNr::CopyActiveColor(cmd, output, colour, *copyExtent);
         transitionColor(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         _state->Barrier(cmd, output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     const auto before = _state->nr.successfulDispatches;
-    _state->Run(cmd, output, depth, motion, output, info, queue);
-    return _state->nr.successfulDispatches != before;
+    bool evaluatedModel = false;
+    _state->Run(cmd, separateColor ? colour : output, depth, motion, output, info, queue, &evaluatedModel,
+                separateColor);
+    const bool composed = _state->nr.successfulDispatches != before;
+    history.advanced = evaluatedModel || composed;
+    return composed;
 }
 
 void DlssNr_Dx12::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
@@ -641,14 +859,16 @@ void DlssNr_Dx12::EndInputHold(NVSDK_NGX_Parameter* params)
 
 bool DlssNr_Dx12::ProcessSeam(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool beforeUpscale,
                               ID3D12CommandQueue* queue, bool rayReconstruction, unsigned long long submissionEpoch,
-                              bool interop, uint32_t featureFlags)
+                              bool interop, uint32_t featureFlags, DlssNr::ColorExtent featureExtent)
 {
     std::lock_guard ownersLock(nrOwnersMutex);
     ActivateNrOwner(this);
     std::lock_guard stateLock(_state->mutex);
     _state->ConsumeControls();
     _state->featureFlags = featureFlags;
-    const auto& cfg = *Config::Instance();
+    if (beforeUpscale)
+        _state->featureExtent = featureExtent;
+    auto& cfg = *Config::Instance();
     // Both seams reach this scheduler; ordinary passes remain in the shared shader pipeline.
     const auto placement = DlssNr::ResolvePlacement(
         cfg.DlssNrRunBeforeSr.value_or_default(), cfg.DlssNrDeferredDlss.value_or_default(),
@@ -656,9 +876,17 @@ bool DlssNr_Dx12::ProcessSeam(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Paramete
     const bool special = placement.finished || placement.deferred;
     // Denoise first owns the ordinary seams in IFeature_Dx12; drop its private features when it is not the active mode.
     if (beforeUpscale)
-        _state->denoiseFirst.Idle(!special && !interop && cfg.DlssNrEnabled.value_or_default() &&
+    {
+        ++_state->sourceSequence;
+        // This owner keeps its models and scratch across placements and bridge paths.
+        // Only the user's explicit Off ages them. Native NR and host guards can force a volatile Off.
+        const bool userDisabled =
+            !cfg.DlssNrEnabled.value_or_default() && !cfg.DlssNrEnabled.value_for_config_or(false);
+        _state->MaintainInactiveResources(userDisabled ? std::optional<uint64_t>(GetTickCount64()) : std::nullopt);
+        _state->denoiseFirst.Idle(!special && !interop && DlssNr::OwnNrEnabled() &&
                                   cfg.DlssNrDenoiseFirst.value_or_default() &&
-                                  DlssNr::CanRunBeforeUpscale_Dx12(params));
+                                  DlssNr::CanRunBeforeUpscale_Dx12(params, _state->featureExtent));
+    }
     if (special)
         _state->EvaluateInternal(cmd, params, beforeUpscale, queue, rayReconstruction, submissionEpoch, interop);
     else
@@ -812,6 +1040,19 @@ void DlssNr_Dx12::DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cm
         });
 }
 
+void DlssNr_Dx12::ResetAbortedInputHistory()
+{
+    std::lock_guard lock(_state->mutex);
+    _state->nr.reset = true;
+    _state->reuse.cadence.Drop();
+    _state->reuse.shownValid = false;
+    if (_state->enlarger)
+    {
+        _state->enlarger->reset = true;
+        _state->enlarger->motionHistory.Clear();
+    }
+}
+
 void DlssNr_Dx12::ResetFinishedCommands(ID3D12CommandList* cmd)
 {
     _descriptorSlots.ResetRecording(cmd);
@@ -821,9 +1062,10 @@ void DlssNr_Dx12::SubmitFinishedCommands(ID3D12CommandQueue* queue, UINT count, 
 {
     BeginFinishedCommands(count, lists).Complete(queue);
 }
-DlssNr::GpuSubmission DlssNr_Dx12::BeginFinishedCommands(UINT count, ID3D12CommandList* const* lists)
+DlssNr::GpuSubmission DlssNr_Dx12::BeginFinishedCommands(UINT count, ID3D12CommandList* const* lists,
+                                                         ID3D12CommandQueue* queue)
 {
-    auto state = _state->BeginFinishedPictureSubmission(count, lists);
+    auto state = _state->BeginFinishedPictureSubmission(count, lists, queue);
     auto descriptors = _descriptorSlots.BeginSubmission(count, lists);
     if (!state && !descriptors)
         return {};
@@ -858,22 +1100,151 @@ void DlssNr_Dx12::QuarantineFinishedCommands(UINT count, ID3D12CommandList* cons
     _state->QuarantineFinishedPictureSubmission(count, lists);
     _descriptorSlots.QuarantineSubmission(count, lists);
 }
+void DlssNr_Dx12::PrepareFinishedReplay(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+{
+    _state->PrepareFinishedPictureReplay(queue, count, lists);
+}
 bool DlssNr_Dx12::WaitFinished() { return _state->WaitForFinishedPicture(); }
-void DlssNr_Dx12::ApplyFinished(ID3D12Resource* picture, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE space,
-                                bool gameFrameHandoff)
+
+bool DlssNr_Dx12::ResetStaleDx11Presentation()
+{
+    // Caller holds the NR owner lock. The old chain is only an identity here.
+    auto& late = _state->late;
+    if (!late.dx11PresentationGeneration || late.dx11PresentationGeneration == dx11PresentationGeneration.load())
+        return false;
+    if (late.presentationChain)
+        late.Presentation(late.presentationChain, true);
+    else
+        late.Cancel();
+    late.presentationChain = nullptr;
+    late.presentationPaused = false;
+    late.dx11PresentationGeneration = 0;
+    return true;
+}
+
+void DlssNr_Dx12::BeginDx11Finished(ID3D12GraphicsCommandList* commands)
 {
     std::lock_guard lock(_state->mutex);
-    if (!Config::Instance()->DlssNrFinishedPicture.value_or_default() ||
-        !Config::Instance()->DlssNrEnabled.value_or_default() || ::State::Instance().externalFrameGeneration ||
-        ::State::Instance().activeFgOutput == FGOutput::DLSSG)
+    auto& late = _state->late;
+    late.dx11Recording = commands;
+    if (commands)
+    {
+        late.dx11BridgeOwner = true;
+        return;
+    }
+    if (!late.dx11BridgeOwner || ResetStaleDx11Presentation())
+        return;
+    late.pendingDx11Frame = 0;
+    late.dx11Swapchain = nullptr;
+    for (auto& slot : late.slots)
+    {
+        if (!slot.dx11Bridge || !slot.pending)
+            continue;
+        if (slot.submitted)
+            slot.pending = false;
+        else
+            slot.frame.OutputWidth = 0;
+        late.reset = true;
+    }
+}
+
+void DlssNr_Dx12::CompleteDx11Finished(ID3D12GraphicsCommandList* commands, ID3D12CommandQueue* queue,
+                                       ID3D12Fence* fence, uint64_t value, bool executed, IDXGISwapChain* presentation,
+                                       IUnknown* device, uint64_t presentationGeneration, uint64_t boundary)
+{
+    std::lock_guard lock(_state->mutex);
+    auto& late = _state->late;
+    if (!commands || late.dx11Recording != commands)
+        return;
+    late.dx11Recording = nullptr;
+    ID3D12GraphicsCommandList* realCommands = nullptr;
+    ID3D12CommandQueue* realQueue = nullptr;
+    if (!Util::CheckForRealObject(__FUNCTION__, commands, (IUnknown**) &realCommands))
+        realCommands = commands;
+    if (queue && !Util::CheckForRealObject(__FUNCTION__, queue, (IUnknown**) &realQueue))
+        realQueue = queue;
+
+    bool retireRecording = !executed;
+    for (auto& slot : late.slots)
+    {
+        if (!executed || !slot.dx11Bridge || slot.producer != realCommands || !slot.submitted || slot.quarantined ||
+            slot.pendingSubmissions || !fence || !value || !realQueue || slot.producerQueue.Get() != realQueue ||
+            !slot.producerLifetime.HasOpenRecording(commands) || !slot.producerLifetime.OrderedOn(realQueue))
+            continue;
+        retireRecording = true;
+
+        // The bridge owns this recording, submits it once, and resets it before its next use.
+        // The feature fence was signalled after all producer tracker signals. Keep both fences.
+        slot.dx11SubmissionFence = fence;
+        slot.dx11SubmissionValue = value;
+
+        if (!presentation || !device || presentationGeneration != dx11PresentationGeneration.load() ||
+            boundary != dx11PresentBoundary.load() || !slot.pending || !slot.frame.OutputWidth ||
+            slot.serial != late.serial || !_state->sourceSequence ||
+            slot.frame.SourceSequence != _state->sourceSequence)
+            continue;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&late.dx11ApplicationDevice))))
+            continue;
+
+        static std::atomic<uint64_t> nextFrame { 0 };
+        slot.dx11Frame = ++nextFrame;
+        late.dx11Swapchain = presentation;
+        late.dx11PresentationGeneration = presentationGeneration;
+        late.pendingDx11Frame = slot.dx11Frame;
+        late.dx11FrameBoundary = boundary;
+    }
+    if (retireRecording)
+        ResetFinishedCommands(commands);
+}
+
+uint64_t DlssNr_Dx12::TakeDx11Finished(IDXGISwapChain* presentation, IUnknown* device, bool allowed, uint64_t boundary)
+{
+    std::lock_guard lock(_state->mutex);
+    auto& late = _state->late;
+    if (!late.dx11BridgeOwner)
+        return 0;
+    if (ResetStaleDx11Presentation())
+        return 0;
+    if (late.dx11Swapchain && late.dx11Swapchain != presentation)
+        return 0;
+    const auto frame = std::exchange(late.pendingDx11Frame, 0);
+    late.dx11Swapchain = nullptr;
+    Microsoft::WRL::ComPtr<IUnknown> deviceIdentity;
+    allowed = allowed && device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&deviceIdentity))) &&
+              deviceIdentity == late.dx11ApplicationDevice;
+    return late.Presentation(presentation, !allowed) && allowed && late.dx11FrameBoundary + 1 == boundary ? frame : 0;
+}
+void DlssNr_Dx12::ApplyFinished(ID3D12Resource* picture, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE space,
+                                bool gameFrameHandoff, IDXGISwapChain* presentation, uint64_t dx11Frame)
+{
+    std::lock_guard lock(_state->mutex);
+    if (_state->late.dx11BridgeOwner &&
+        (!dx11Frame || _state->late.dx11PresentationGeneration != dx11PresentationGeneration.load() ||
+         _state->late.dx11FrameBoundary + 1 != dx11PresentBoundary.load()))
+        return; // An internal FG callback may also visit this presentation.
+    if (!Config::Instance()->DlssNrFinishedPicture.value_or_default() || !DlssNr::OwnNrEnabled() ||
+        (!gameFrameHandoff &&
+         (::State::Instance().externalFrameGeneration || ::State::Instance().activeFgOutput == FGOutput::DLSSG)))
         _state->late.Cancel();
     else if (picture && queue)
-        _state->ApplyFinishedColor(picture, queue, space, gameFrameHandoff);
+    {
+        if (!presentation || _state->late.Presentation(presentation, false))
+            _state->ApplyFinishedColor(picture, queue, space, gameFrameHandoff, dx11Frame);
+    }
     _state->Publish();
 }
-void DlssNr_Dx12::ApplyFinishedDx11(IDXGISwapChain* swapchain)
+void DlssNr_Dx12::PauseFinished(IDXGISwapChain* presentation)
 {
-    _state->ApplyToFinishedPictureDx11(swapchain);
+    std::lock_guard lock(_state->mutex);
+    _state->late.Presentation(presentation, true);
+    _state->Publish();
+}
+void DlssNr_Dx12::ApplyFinishedDx11(IDXGISwapChain* swapchain, uint64_t dx11Frame)
+{
+    std::lock_guard lock(_state->mutex);
+    if (_state->late.dx11PresentationGeneration == dx11PresentationGeneration.load() &&
+        _state->late.dx11FrameBoundary + 1 == dx11PresentBoundary.load())
+        _state->ApplyToFinishedPictureDx11(swapchain, dx11Frame);
     _state->Publish();
 }
 std::string DlssNr_Dx12::FinishedStatus() { return _state->FinishedPictureStatus(); }
@@ -894,7 +1265,8 @@ void FinishedPictureSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12Comma
 {
     BeginFinishedPictureSubmission(count, lists).Complete(queue);
 }
-GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists) noexcept
+GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists,
+                                             ID3D12CommandQueue* queue) noexcept
 {
     if (::State::Instance().isShuttingDown)
         return {};
@@ -908,7 +1280,7 @@ GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* cons
             std::shared_ptr<std::vector<GpuSubmission>> pending;
             for (auto* owner : owners)
             {
-                auto submission = owner->BeginFinishedCommands(count, lists);
+                auto submission = owner->BeginFinishedCommands(count, lists, queue);
                 if (!submission)
                     continue;
                 if (!pending)
@@ -949,7 +1321,10 @@ GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* cons
             // unvisited owners before reset/retirement can acquire the registry.
             // Walk directly: allocating another snapshot would repeat the failure.
             for (auto* owner : nrOwners)
+            {
+                owner->PrepareFinishedReplay(queue, count, lists);
                 owner->QuarantineFinishedCommands(count, lists);
+            }
             throw;
         }
     }
@@ -998,8 +1373,8 @@ void ApplyToFinishedPicture(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue
     const bool externalFgActive =
         ::State::Instance().externalFrameGeneration || ::State::Instance().activeFgOutput == FGOutput::DLSSG;
     // Swapchain calls must precede NR locks: FG Present can submit commands while holding its own lock.
-    if (swapchain && queue && config.DlssNrEnabled.value_or_default() &&
-        config.DlssNrFinishedPicture.value_or_default() && !externalFgActive)
+    if (swapchain && queue && DlssNr::OwnNrEnabled() && config.DlssNrFinishedPicture.value_or_default() &&
+        !externalFgActive)
     {
         if (StreamlinePicture::RenderQueue(swapchain) || FAILED(swapchain->QueryInterface(IID_PPV_ARGS(&chain))) ||
             FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&picture))))
@@ -1010,6 +1385,29 @@ void ApplyToFinishedPicture(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue
     if (activeNrOwner)
         activeNrOwner->ApplyFinished(picture.Get(), queue, space);
 }
+static bool CanApplyDx11FinishedPicture(HWND window)
+{
+    const auto& state = ::State::Instance();
+    if (!window || !Config::Instance()->DlssNrFinishedPicture.value_or_default() || !OwnNrEnabled() ||
+        state.isShuttingDown || IdentifyGpu::getPrimaryGpu().usesDxvk || state.externalFrameGeneration ||
+        state.activeFgNvngx != FGNvngxReplacement::None || state.activeFgOutput == FGOutput::DLSSG ||
+        state.activeFgInput == FGInput::DLSSG || state.dlssgDetectedInterpolationCount > 1)
+        return false;
+    const auto foreground = GetForegroundWindow();
+    const auto root = GetAncestor(window, GA_ROOTOWNER);
+    return root && foreground && !IsIconic(window) && GetAncestor(foreground, GA_ROOTOWNER) == root;
+}
+
+void ApplyToDx11BridgePicture(IDXGISwapChain* swapchain, ID3D12Resource* picture, ID3D12CommandQueue* queue,
+                              uint64_t dx11Frame, HWND window)
+{
+    if (!swapchain || !picture || !queue || !dx11Frame || !CanApplyDx11FinishedPicture(window))
+        return;
+    const auto space = ReadFinishedSpace(swapchain, picture);
+    std::lock_guard lock(nrOwnersMutex);
+    if (activeNrOwner)
+        activeNrOwner->ApplyFinished(picture, queue, space, false, nullptr, dx11Frame);
+}
 void ApplyToStreamlinePicture(IDXGISwapChain* swapchain, ID3D12Resource* picture, ID3D12CommandQueue* queue)
 {
     if (::State::Instance().isShuttingDown)
@@ -1019,19 +1417,43 @@ void ApplyToStreamlinePicture(IDXGISwapChain* swapchain, ID3D12Resource* picture
     const auto space = ReadFinishedSpace(swapchain, picture);
     std::lock_guard lock(nrOwnersMutex);
     if (activeNrOwner)
-        activeNrOwner->ApplyFinished(picture, queue, space, true);
+        activeNrOwner->ApplyFinished(picture, queue, space, true, swapchain);
 }
-void ApplyToFinishedPictureDx11(IDXGISwapChain* swapchain)
+void PauseStreamlinePicture(IDXGISwapChain* swapchain)
 {
-    if (::State::Instance().isShuttingDown)
-        return;
-    const bool externalFgActive =
-        ::State::Instance().externalFrameGeneration || ::State::Instance().activeFgOutput == FGOutput::DLSSG;
-    if (externalFgActive)
+    if (::State::Instance().isShuttingDown || !swapchain)
         return;
     std::lock_guard lock(nrOwnersMutex);
     if (activeNrOwner)
-        activeNrOwner->ApplyFinishedDx11(swapchain);
+        activeNrOwner->PauseFinished(swapchain);
+}
+uint64_t Dx11FinishedPresentationGeneration() { return dx11PresentationGeneration.load(); }
+
+uint64_t Dx11FinishedEvaluationBoundary()
+{
+    dx11FinishedBridgeSeen.store(true, std::memory_order_release);
+    return dx11PresentBoundary.load();
+}
+
+void InvalidateDx11FinishedPresentation() { ++dx11PresentationGeneration; }
+
+uint64_t TakeDx11FinishedPicture(IDXGISwapChain* presentation, IUnknown* device, HWND window)
+{
+    if (!presentation || ::State::Instance().isShuttingDown || !dx11FinishedBridgeSeen.load(std::memory_order_acquire))
+        return 0;
+    // Count the app's real Present even before this evaluation activates an NR owner.
+    const auto boundary = ++dx11PresentBoundary;
+    const bool allowed = CanApplyDx11FinishedPicture(window);
+    std::lock_guard lock(nrOwnersMutex);
+    return activeNrOwner ? activeNrOwner->TakeDx11Finished(presentation, device, allowed, boundary) : 0;
+}
+void ApplyToFinishedPictureDx11(IDXGISwapChain* swapchain, uint64_t dx11Frame, HWND window)
+{
+    if (!dx11Frame || !CanApplyDx11FinishedPicture(window))
+        return;
+    std::lock_guard lock(nrOwnersMutex);
+    if (activeNrOwner)
+        activeNrOwner->ApplyFinishedDx11(swapchain, dx11Frame);
 }
 void FinishedPictureColorSpace(IDXGISwapChain* swapchain, DXGI_COLOR_SPACE_TYPE colorSpace)
 {

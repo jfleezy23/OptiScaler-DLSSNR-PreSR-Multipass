@@ -36,8 +36,10 @@ struct GpuLifetime::Impl
     {
         ID3D12CommandList* commands = nullptr; // identity only, never dereferenced
         std::atomic_bool open { true };
+        bool destructionTracked = false;
         bool signalFailed = false;
         unsigned pendingSubmissions = 0;
+        unsigned submissions = 0; // Saturates at two: a replay no longer identifies the original source bytes.
         // Only the latest value on each queue is needed, including when the list is replayed.
         std::map<std::shared_ptr<Timeline>, UINT64> completions;
         bool Complete() const { return !open && Finished(); }
@@ -98,7 +100,7 @@ struct GpuLifetime::Impl
     std::vector<std::shared_ptr<Timeline>> timelines;
     bool collecting = false;
     std::shared_ptr<Impl> abandoned;
-    void Collect();
+    bool Collect();
     static bool Complete(const Uses& uses)
     {
         return std::all_of(uses.begin(), uses.end(), [](const auto& use) { return use->Complete(); });
@@ -155,6 +157,8 @@ void GpuLifetime::Record(ID3D12GraphicsCommandList* commands)
         auto* watch = new Impl::RecordingWatch(use);
         if (FAILED(commands->SetPrivateDataInterface(state->watchKey, watch)))
             watch->recording.reset(); // Failure must not pretend the recording was discarded.
+        else
+            use->destructionTracked = true;
         watch->Release();
     }
     state->currentGeneration.push_back(use);
@@ -174,6 +178,74 @@ std::function<bool()> GpuLifetime::CompletionProbe(ID3D12GraphicsCommandList* co
             };
     return [] { return false; };
 }
+std::function<bool()> GpuLifetime::StableCompletionProbe(ID3D12GraphicsCommandList* commands)
+{
+    const auto state = impl;
+    std::lock_guard lock(state->mutex);
+    commands = Identity(commands);
+    for (const auto& use : state->recordings)
+        if (use->open && use->commands == commands)
+            return [state, use]
+            {
+                std::lock_guard lock(state->mutex);
+                return !use->completions.empty() && use->Complete();
+            };
+    return [] { return false; };
+}
+std::function<bool()> GpuLifetime::SingleSubmissionCompletionProbe(ID3D12GraphicsCommandList* commands)
+{
+    const auto state = impl;
+    std::lock_guard lock(state->mutex);
+    commands = Identity(commands);
+    for (const auto& use : state->recordings)
+        if (use->open && use->commands == commands)
+            return [state, use]
+            {
+                std::lock_guard lock(state->mutex);
+                return use->destructionTracked && use->submissions == 1 && !use->completions.empty() && use->Finished();
+            };
+    return [] { return false; };
+}
+std::function<bool()> GpuLifetime::UnsubmittedRecordingProbe(ID3D12GraphicsCommandList* commands)
+{
+    const auto state = impl;
+    std::lock_guard lock(state->mutex);
+    commands = Identity(commands);
+    for (const auto& use : state->recordings)
+        if (use->open && use->commands == commands)
+            return [state, use]
+            {
+                std::lock_guard lock(state->mutex);
+                return use->destructionTracked && use->open && use->submissions == 0 && !use->signalFailed;
+            };
+    return [] { return false; };
+}
+std::function<bool(ID3D12CommandQueue*)> GpuLifetime::OrderingProbe(ID3D12GraphicsCommandList* commands)
+{
+    const auto state = impl;
+    std::lock_guard lock(state->mutex);
+    commands = Identity(commands);
+    for (const auto& use : state->currentGeneration)
+        if (use->open && use->commands == commands)
+            return [state, use](ID3D12CommandQueue* queue)
+            {
+                std::lock_guard lock(state->mutex);
+                if (use->signalFailed || use->pendingSubmissions || use->completions.empty())
+                    return false;
+                if (!queue)
+                    return use->Finished();
+                queue = Identity(queue);
+                return std::all_of(use->completions.begin(), use->completions.end(),
+                                   [&](const auto& completion)
+                                   {
+                                       const auto& timeline = completion.first;
+                                       return timeline->queue.Get() == queue && !timeline->failed &&
+                                              timeline->fence->GetCompletedValue() != UINT64_MAX;
+                                   });
+            };
+    return [](ID3D12CommandQueue*) { return false; };
+}
+
 GpuSubmission GpuLifetime::BeginSubmission(UINT count, ID3D12CommandList* const* lists)
 {
     const auto state = impl;
@@ -187,9 +259,13 @@ GpuSubmission GpuLifetime::BeginSubmission(UINT count, ID3D12CommandList* const*
         {
             const auto* commands = Identity(lists[i]);
             for (const auto& use : state->recordings)
-                if (use->open && use->commands == commands &&
-                    std::find(matched.begin(), matched.end(), use) == matched.end())
-                    matched.push_back(use);
+                if (use->open && use->commands == commands)
+                {
+                    if (use->submissions < 2)
+                        ++use->submissions;
+                    if (std::find(matched.begin(), matched.end(), use) == matched.end())
+                        matched.push_back(use);
+                }
         }
         if (matched.empty())
             return {};
@@ -287,11 +363,16 @@ void GpuLifetime::Collect()
     const auto state = impl; // A retirement callback may release the wrapper.
     state->Collect();
 }
-void GpuLifetime::Impl::Collect()
+bool GpuLifetime::CollectRetired()
+{
+    const auto state = impl;
+    return state->Collect();
+}
+bool GpuLifetime::Impl::Collect()
 {
     std::lock_guard lock(mutex);
     if (collecting)
-        return;
+        return true; // The outer collector is still processing retirement callbacks.
     struct CollectionScope
     {
         bool& active;
@@ -318,6 +399,7 @@ void GpuLifetime::Impl::Collect()
         for (auto& destroy : ready)
             destroy();
     }
+    return !retired.empty();
 }
 bool GpuLifetime::GpuComplete()
 {
@@ -332,6 +414,25 @@ bool GpuLifetime::Idle()
     std::lock_guard lock(state->mutex);
     state->Collect();
     return !state->collecting && state->recordings.empty();
+}
+bool GpuLifetime::OrderedOn(ID3D12CommandQueue* queue)
+{
+    const auto state = impl;
+    std::lock_guard lock(state->mutex);
+    queue = Identity(queue);
+    return queue && !state->recordings.empty() &&
+           std::all_of(state->recordings.begin(), state->recordings.end(),
+                       [&](const auto& use)
+                       {
+                           return !use->signalFailed && !use->pendingSubmissions && !use->completions.empty() &&
+                                  std::all_of(use->completions.begin(), use->completions.end(),
+                                              [&](const auto& completion)
+                                              {
+                                                  const auto& timeline = completion.first;
+                                                  return timeline->queue.Get() == queue && !timeline->failed &&
+                                                         timeline->fence->GetCompletedValue() != UINT64_MAX;
+                                              });
+                       });
 }
 void GpuLifetime::FinishSubmitted()
 {

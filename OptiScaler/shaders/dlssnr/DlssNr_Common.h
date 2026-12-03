@@ -11,6 +11,7 @@
 // so it does not belong in a shader class.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,14 +30,24 @@ enum DlssNrMode : uint32_t
     DlssNrMode_Meter = 3,
     DlssNrMode_AutoExposure = 11,
     DlssNrMode_ResizePrivateGuides = 10,
-    DlssNrMode_EncodeResizeField = 12
+    DlssNrMode_EncodeResizeField = 12,
+    DlssNrMode_CleanMotion = 13,     // remove source jitter while retaining source sampling and vector units
+    DlssNrMode_SuperiorCarrier = 14, // encoded-domain NR edit, independent of the legacy nonlinear carrier
+    DlssNrMode_SuperiorDecode = 15,
+    DlssNrMode_SuperiorLow = 16
 };
+
+constexpr uint32_t kDlssNrF5GuidedTransfer = 12;
 
 inline bool DlssNrUsesDlssEnlargement(uint32_t transfer) { return transfer == 2 || transfer == 4; }
 
 // The spatial mode is used until the caller has supplied an enlarged DLSS carrier.
 inline uint32_t DlssNrSpatialTransfer(uint32_t transfer)
 {
+    if (transfer == kDlssNrF5GuidedTransfer)
+        return 0; // The native DX12 caller admits F5 explicitly; other routes preserve Classic.
+    if (transfer == 11)
+        return 1; // Unsupported Superior routes retain an ordinary valid NR result.
     return DlssNrUsesDlssEnlargement(transfer) ? transfer - 1 : std::min(transfer, 3u);
 }
 
@@ -72,6 +83,9 @@ struct DlssNrFrameInfo
     // top of that counts it twice.
     float MvScaleX = 1.0f;
     float MvScaleY = 1.0f;
+    // Retain raw metadata validity before adapters apply the legacy ordinary-NR fallback.
+    // Owned spatial/private conversions must not reinterpret a malformed scale as pixel motion.
+    bool MotionScaleValid = true;
 
     // Throw away the model's history. Set it on a cut, a teleport, or the first frame of a feature.
     bool Reset = false;
@@ -85,6 +99,10 @@ struct DlssNrFrameInfo
     // a UAV. The DX12 pass uses this to preserve the caller's state and to fall back through a copy
     // when a pre-SR colour resource was not created with UAV support.
     bool BeforeUpscale = false;
+    // Explicit adapter provenance, not inferred from zero jitter or zero motion. Only an
+    // ordinary native DLSS/DLSSD resolved output has a known fixed post-SR color lattice.
+    // This does not promise temporally identical pixel values (DLAA/RR can still vary).
+    bool ResolvedPostSrColor = false;
     // Owned copy, not the game's Color: always arrives/returns NON_PIXEL_SHADER_RESOURCE.
     bool PrivateColorCopy = false;
     bool FinishedPicture = false;
@@ -98,6 +116,9 @@ struct DlssNrFrameInfo
     // the DX11/Vulkan bridges use their successfully submitted frame counter. A feature created in an
     // epoch is never evaluated until this value changes.
     unsigned long long SubmissionEpoch = 0;
+    // Owned input-evaluation sequence, independent of generated/presented frames.
+    // Finished capture retains the source sequence with its guides; zero uses the synchronous owner seam.
+    unsigned long long SourceSequence = 0;
     float FrameTimeMs = 16.67f;
 
     // The scale the game multiplied its buffer by for float precision, which DLSS is told so it can
@@ -128,10 +149,68 @@ struct DlssNrFrameInfo
     // DLSS permits motion vectors at either render or output resolution. This flag comes from the
     // feature-create flags and decides which valid-region dimensions apply to the motion texture.
     bool MotionVectorsLowResolution = false;
+    bool MotionVectorsJittered = false;
+    float JitterX = 0, JitterY = 0; // Source projection jitter in decoded render-pixel coordinates.
+    bool JitterOffsetsValid = false;
     // DLSS output extent, independent of the NR injection point or working scale.
     unsigned int OutputWidth = 0;
     unsigned int OutputHeight = 0;
+    // Optional post-SR color extent after OptiScaler output scaling. OutputWidth/Height
+    // continue to describe the engine's high-resolution motion-vector sampling domain.
+    unsigned int ActiveColorWidth = 0;
+    unsigned int ActiveColorHeight = 0;
 };
+
+namespace DlssNr
+{
+// Temporal metadata belongs to the clean-image consumer, not the ordinary NR model.
+struct CleanMotionHistory
+{
+    struct Plan
+    {
+        float x = 0, y = 0;
+        bool valid = true, reset = true, zeroMotion = false;
+    };
+    float x = 0, y = 0;
+    unsigned long long epoch = 0;
+    bool valid = false, jittered = false;
+
+    void Clear() { valid = false; }
+    Plan Prepare(const DlssNrFrameInfo& frame, bool reset) const
+    {
+        Plan result;
+        if (frame.MotionVectorsJittered &&
+            (!frame.JitterOffsetsValid || !std::isfinite(frame.JitterX) || !std::isfinite(frame.JitterY)))
+        {
+            result.valid = false;
+            return result;
+        }
+        result.reset = reset || !valid || frame.SourceSequence <= epoch || frame.SourceSequence - epoch != 1 ||
+                       jittered != frame.MotionVectorsJittered;
+        if (frame.MotionVectorsJittered)
+        {
+            // NGX motion points current -> previous; projected p_n=s_n+j_n gives j_previous-j_current.
+            // On a reset/gap there is no compatible previous source phase: discard motion, then seed history.
+            result.zeroMotion = result.reset;
+            if (!result.reset)
+            {
+                result.x = x - frame.JitterX;
+                result.y = y - frame.JitterY;
+                result.valid = std::isfinite(result.x) && std::isfinite(result.y);
+            }
+        }
+        return result;
+    }
+    void Commit(const DlssNrFrameInfo& frame)
+    {
+        x = frame.JitterX;
+        y = frame.JitterY;
+        epoch = frame.SourceSequence;
+        jittered = frame.MotionVectorsJittered;
+        valid = true;
+    }
+};
+} // namespace DlssNr
 
 struct alignas(256) DlssNrConstants
 {
@@ -241,6 +320,8 @@ struct alignas(256) DlssNrConstants
     uint32_t ExposureSourceHeight;
     uint32_t ExposurePadding;
     float ExposureAnchors[16]; // Eight float2 pairs, packed as four float4s in HLSL.
+    // Memberwise identity ignores the constant-buffer alignment padding.
+    bool operator==(const DlssNrConstants&) const = default;
 };
 static_assert(sizeof(DlssNrConstants) == 256);
 static_assert(offsetof(DlssNrConstants, ReplaceDetailStrength) == 132);

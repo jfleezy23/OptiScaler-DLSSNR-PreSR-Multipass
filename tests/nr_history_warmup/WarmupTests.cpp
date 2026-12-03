@@ -71,6 +71,7 @@ struct State
         ID3D12Resource* hdrCopy = nullptr;
         ID3D12Resource* colorSmall = nullptr;
         ID3D12Resource* outputNative = nullptr;
+        bool outputNativeFailed = false;
         ID3D12Resource* activeColor = nullptr;
     };
     struct Nr : Surfaces

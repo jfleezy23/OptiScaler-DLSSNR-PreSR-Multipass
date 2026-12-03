@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -36,5 +36,17 @@ inline Microsoft::WRL::ComPtr<ID3D12CommandQueue> RenderQueue(IDXGISwapChain* sw
     return queue;
 }
 using GetFunction = void* (*) (const char*);
-void* Wrap(const char* name, GetFunction getFunction, bool local = false);
+enum class PictureRuntime
+{
+    NativeRoot,
+    NativeOta,
+    Local
+};
+// External FG may discover an unused OTA plugin before the active root plugin.
+// Each export and its cached picture callbacks retain their own process-lifetime binding.
+bool HookNativeExport(HMODULE module, GetFunction function);
+bool IsNativeExportHooked(HMODULE module);
+// Actual successful HWND/legacy creation only, not a guessed queue at Present.
+void RegisterCreatedQueue(IDXGISwapChain* swapchain, IUnknown* device, HWND window);
+void* Wrap(const char* name, GetFunction getFunction, PictureRuntime runtime = PictureRuntime::NativeRoot);
 } // namespace DlssNr::StreamlinePicture

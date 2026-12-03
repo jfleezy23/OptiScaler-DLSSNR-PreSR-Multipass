@@ -158,7 +158,8 @@ bool EnabledForSession()
     auto config = Config::Instance();
     if (!config)
         return false;
-    return config->XeMfgUnlock.value_or_default();
+    return config->XeMfgUnlock.value_or_default() && !config->ExternalFrameGeneration.value_or_default() &&
+           !config->FGDLSSGAdaMfgUnlock.value_or_default() && !config->FGDLSSGAmpereMfgUnlock.value_or_default();
 }
 
 bool Pending()
@@ -410,9 +411,8 @@ void TryApply(HMODULE module)
     }
 
     unsigned int targetCeiling = Config::Instance()->XeMfgMaxFrames.value_or(kDefaultMaxFrames);
-    bool enablePacing = Config::Instance()->XeMfgExtraPacing.value_or(true);
 
-    bool result = ApplyToMemory(baseAddress, imageSize, targetCeiling, enablePacing, g_status);
+    bool result = ApplyToMemory(baseAddress, imageSize, targetCeiling, true, g_status);
     if (result)
     {
         g_applied = true;

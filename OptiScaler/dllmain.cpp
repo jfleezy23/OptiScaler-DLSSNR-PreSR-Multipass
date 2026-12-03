@@ -15,6 +15,7 @@
 
 #include <proxies/XeSS_Proxy.h>
 #include <proxies/XeFG_Proxy.h>
+#include <proxies/XeFGPreloadPolicy.h>
 #include <proxies/XeLL_Proxy.h>
 #include <proxies/NVNGX_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
@@ -43,6 +44,7 @@
 #include <hooks/Streamline_Hooks.h>
 
 #include <nvapi/NvApiHooks.h>
+#include <dlssnr/DlssNr_Fp8Trial.h>
 
 #include "spoofing/User32_Spoofing.h"
 
@@ -50,10 +52,12 @@
 #include <magic_enum.hpp>
 #include <version_check.h>
 #include <misc/IdentifyGpu.h>
+#include <dlssnr/DlssNr_DriverGate.h>
 #include <sha1/sha1.hpp>
 
+// The attach scan completes before the sole late worker can start. That worker pins this DLL;
+// explicit detach cannot overlap it, and process termination skips plugin cleanup.
 static std::vector<HMODULE> _asiHandles;
-static std::vector<std::filesystem::directory_entry> _lateLoadingEntries;
 static bool _passThruMode = false;
 
 typedef const char*(CDECL* PFN_wine_get_version)(void);
@@ -213,6 +217,7 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
 
 void LoadAsiPlugins()
 {
+    std::vector<std::filesystem::directory_entry> lateLoadingEntries;
     std::filesystem::path pluginPath(Config::Instance()->PluginPath.value_or(L"plugins"));
     auto folderPath = pluginPath.wstring();
 
@@ -238,9 +243,12 @@ void LoadAsiPlugins()
             HMODULE hMod = nullptr;
 
             if (fileName.rfind(L"-loadlate") != std::wstring::npos)
-                _lateLoadingEntries.push_back(entry);
-            else
-                hMod = NtdllProxy::LoadLibraryExW_Ldr(entry.path().c_str(), NULL, 0);
+            {
+                lateLoadingEntries.push_back(entry);
+                continue;
+            }
+
+            hMod = NtdllProxy::LoadLibraryExW_Ldr(entry.path().c_str(), NULL, 0);
 
             if (hMod != nullptr)
             {
@@ -283,75 +291,90 @@ void LoadAsiPlugins()
                 DWORD err = GetLastError();
                 LOG_ERROR(L"Failed to load: {}, error {:X}", entry.path().wstring(), err);
             }
+        }
+    }
 
-            if (_lateLoadingEntries.size() > 0)
+    if (lateLoadingEntries.empty())
+        return;
+
+    // Late callbacks can outlive the caller. Keep this DLL resident for the process;
+    // a temporary reference cannot be released reliably through our self-unload hooks.
+    HMODULE workerModule = nullptr;
+    if (!KernelBaseProxy::GetModuleHandleExW_()(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                                reinterpret_cast<LPCWSTR>(&LoadAsiPlugins), &workerModule))
+    {
+        LOG_ERROR("Failed to pin OptiScaler for late-load plugins, error {:X}", GetLastError());
+        return;
+    }
+
+    auto delay = Config::Instance()->LateAsiPluginsDelay.value_or_default();
+    try
+    {
+        std::thread(
+            [entries = std::move(lateLoadingEntries), delay]()
             {
-                std::thread(
-                    []()
+                try
+                {
+                    LOG_INFO("Waiting {} seconds before loading late-load plugins...", delay);
+                    std::this_thread::sleep_for(std::chrono::seconds(delay));
+
+                    for (const auto& entry : entries)
                     {
-                        try
+                        HMODULE hMod = NtdllProxy::LoadLibraryExW_Ldr(entry.path().c_str(), NULL, 0);
+
+                        if (hMod != nullptr)
                         {
+                            LOG_INFO(L"Loaded late: {}", entry.path().wstring());
+                            _asiHandles.push_back(hMod);
 
-                            auto delay = Config::Instance()->LateAsiPluginsDelay.value_or_default();
-                            LOG_INFO("Waiting {} seconds before loading late-load plugins...", delay);
-                            std::this_thread::sleep_for(std::chrono::seconds(delay));
+                            auto init = (PFN_InitializeASI) KernelBaseProxy::GetProcAddress_()(hMod, "InitializeASI");
 
-                            for (const auto& entry : _lateLoadingEntries)
+                            auto patchResult =
+                                (PFN_PatchResult) KernelBaseProxy::GetProcAddress_()(hMod, "PatchResult");
+
+                            if (init != nullptr)
+                                init();
+
+                            if (patchResult != nullptr)
                             {
-                                HMODULE hMod = NtdllProxy::LoadLibraryExW_Ldr(entry.path().c_str(), NULL, 0);
-
-                                if (hMod != nullptr)
+                                auto pr = patchResult();
+                                if (pr)
                                 {
-                                    LOG_INFO(L"Loaded late: {}", entry.path().wstring());
-                                    _asiHandles.push_back(hMod);
+                                    LOG_INFO("Game patching is successful");
+                                    State::Instance().isOptiPatcherSucceed = true;
+                                    LOG_INFO("Disabling spoofing");
 
-                                    auto init =
-                                        (PFN_InitializeASI) KernelBaseProxy::GetProcAddress_()(hMod, "InitializeASI");
+                                    if (!Config::Instance()->DxgiSpoofing.has_value())
+                                        Config::Instance()->DxgiSpoofing.set_volatile_value(false);
 
-                                    auto patchResult =
-                                        (PFN_PatchResult) KernelBaseProxy::GetProcAddress_()(hMod, "PatchResult");
-
-                                    if (init != nullptr)
-                                        init();
-
-                                    if (patchResult != nullptr)
+                                    if (!Config::Instance()->VulkanSpoofing.has_value() ||
+                                        !Config::Instance()->VulkanSpoofing.value_for_config())
                                     {
-                                        auto pr = patchResult();
-                                        if (pr)
-                                        {
-                                            LOG_INFO("Game patching is successful");
-                                            State::Instance().isOptiPatcherSucceed = true;
-                                            LOG_INFO("Disabling spoofing");
-
-                                            if (!Config::Instance()->DxgiSpoofing.has_value())
-                                                Config::Instance()->DxgiSpoofing.set_volatile_value(false);
-
-                                            if (!Config::Instance()->VulkanSpoofing.has_value() ||
-                                                !Config::Instance()->VulkanSpoofing.value_for_config())
-                                            {
-                                                Config::Instance()->VulkanSpoofing.set_volatile_value(false);
-                                            }
-
-                                            if (!Config::Instance()->VulkanExtensionSpoofing.has_value())
-                                                Config::Instance()->VulkanExtensionSpoofing.set_volatile_value(false);
-                                        }
+                                        Config::Instance()->VulkanSpoofing.set_volatile_value(false);
                                     }
-                                }
-                                else
-                                {
-                                    DWORD err = GetLastError();
-                                    LOG_ERROR(L"Failed to load: {}, error {:X}", entry.path().wstring(), err);
+
+                                    if (!Config::Instance()->VulkanExtensionSpoofing.has_value())
+                                        Config::Instance()->VulkanExtensionSpoofing.set_volatile_value(false);
                                 }
                             }
                         }
-                        catch (...)
+                        else
                         {
-                            LOG_ERROR("Exception occurred while loading late-load plugins");
+                            DWORD err = GetLastError();
+                            LOG_ERROR(L"Failed to load: {}, error {:X}", entry.path().wstring(), err);
                         }
-                    })
-                    .detach();
-            }
-        }
+                    }
+                }
+                catch (...)
+                {
+                    LOG_ERROR("Exception occurred while loading late-load plugins");
+                }
+            })
+            .detach();
+    }
+    catch (const std::exception& error)
+    {
+        LOG_ERROR("Failed to start late-load plugin worker: {}", error.what());
     }
 }
 
@@ -1730,7 +1753,10 @@ void CheckMemoryForProxies()
 
     XeSSProxy::InitXeSS();
     XeSSProxy::InitXeSSDx11();
-    XeFGProxy::InitXeFG();
+    if (XeFGPreloadPolicy::ShouldPreloadAtStartup(State::Instance().externalFrameGeneration))
+        XeFGProxy::InitXeFG();
+    else
+        LOG_INFO("External FG: not preloading libxess_fg.dll; the game keeps its own XeSS-FG library");
     XeLLProxy::InitXeLL();
 
     XellHooks::Hook();
@@ -1741,6 +1767,17 @@ void CheckMemoryForProxies()
 DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
 {
     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+    if (primaryGpu.vendorId == VendorId::Nvidia)
+    {
+        const auto verdict =
+            DlssNr::DriverGate::Resolve(State::Instance().isRunningOnLinux, primaryGpu.nvidiaDriverVersion);
+        DlssNr::DriverGate::Publish(verdict, primaryGpu.nvidiaDriverVersion);
+        if (verdict == DlssNr::DriverGate::Verdict::TooOld)
+        {
+            Config::Instance()->DlssNrEnabled.set_volatile_value(false);
+            LOG_WARN("DLSS-NR disabled: {}", DlssNr::DriverGate::BlockedMessage(primaryGpu.nvidiaDriverVersion));
+        }
+    }
 
     // We don't yet know if the GPU supports FSR 4 so hook any AMD
     if (primaryGpu.vendorId == VendorId::AMD)
@@ -1840,6 +1877,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 #endif
 
         PrepareLogger();
+        DlssNr::Fp8::SelectedAtStartup();
 
         spdlog::warn("{0} loaded", VER_PRODUCT_NAME);
         spdlog::warn("---------------------------------");
@@ -1930,7 +1968,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                      (fallbackType == "xefg" ? "XeFG" : "FSRFG"));
         }
 
-        const bool xeMfgUnlock = Config::Instance()->XeMfgUnlock.value_or_default();
+        const bool xeMfgUnlock = XeMfgLoader::EnabledForSession();
         if (xeMfgUnlock && !State::Instance().externalFrameGeneration)
         {
             auto* cfg = Config::Instance();
@@ -2271,7 +2309,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 NtdllProxy::FreeLibrary_Ldr(_asiHandles[i]);
         }
 
-        for (const PVOID& v : State::Instance().modulesToFree)
+        for (const PVOID& v : State::Instance().modulesToFree.TryTakeForDetach())
         {
             NtdllProxy::FreeLibrary_Ldr(v);
         }

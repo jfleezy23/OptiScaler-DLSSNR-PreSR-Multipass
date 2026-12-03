@@ -1,4 +1,5 @@
 ﻿#include <pch.h>
+#include <dlssnr/DlssNr_OwnNr.h>
 
 #include <functional>
 #include <vector>
@@ -6,6 +7,12 @@
 #include "IFeature_Dx12.h"
 #include "State.h"
 #include <dlssnr/DlssNr_Pipeline_Dx12.h>
+
+void IFeature_Dx12::ResetAbortedNeuralRenderingHistory()
+{
+    if (NeuralRendering)
+        NeuralRendering->ResetAbortedInputHistory();
+}
 
 void IFeature_Dx12::ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                                     D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState) const
@@ -31,9 +38,6 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
 
     if (result)
     {
-        if (!Config::Instance()->OverlayMenu.value_or_default() && (Imgui == nullptr || Imgui.get() == nullptr))
-            Imgui = std::make_unique<Menu_Dx12>(Util::GetProcessWindow(), InDevice);
-
         OutputScaler = std::make_unique<OS_Dx12>("Output Scaling", InDevice, (TargetWidth() < DisplayWidth()));
         RCAS = std::make_unique<RCAS_Dx12>("RCAS", InDevice);
         Bias = std::make_unique<Bias_Dx12>("Bias", InDevice); // TODO: not needed on DLSS/DLSSD
@@ -45,8 +49,25 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
     return result;
 }
 
+void IFeature_Dx12::BeginDx11Finished()
+{
+    if (NeuralRendering)
+        NeuralRendering->BeginDx11Finished();
+}
+
+void IFeature_Dx12::CompleteDx11Finished(ID3D12GraphicsCommandList* commands, ID3D12CommandQueue* queue,
+                                         ID3D12Fence* fence, uint64_t value, bool executed,
+                                         IDXGISwapChain* presentation, IUnknown* device,
+                                         uint64_t presentationGeneration, uint64_t boundary)
+{
+    if (NeuralRendering)
+        NeuralRendering->CompleteDx11Finished(commands, queue, fence, value, executed, presentation, device,
+                                              presentationGeneration, boundary);
+}
+
 bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
-                             ID3D12CommandQueue* timingQueue, uint64_t submissionEpoch, bool sourceRayReconstruction)
+                             ID3D12CommandQueue* timingQueue, uint64_t submissionEpoch, bool sourceRayReconstruction,
+                             bool dx11Bridge)
 {
     const bool interop = timingQueue != nullptr;
     if (!interop)
@@ -79,8 +100,10 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
         return false;
     }
 
-    if (!NeuralRendering && Config::Instance()->DlssNrEnabled.value_or_default())
+    if (!NeuralRendering && DlssNr::OwnNrEnabled())
         NeuralRendering = std::make_unique<DlssNr_Dx12>("Neural Rendering", Device);
+    if (dx11Bridge && NeuralRendering)
+        NeuralRendering->BeginDx11Finished(InCommandList);
 
     // Hold the inputs shared by NR and SR, not just NR's colour. Restore temporary
     // jitter/exposure/reset parameters even when evaluation exits early.
@@ -142,27 +165,29 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     RestoreUpscalerResources_Dx12 restoreResources(InParameters);
 
     const bool rayReconstruction = sourceRayReconstruction || upscaler == Upscaler::DLSSD;
+    const DlssNr::ColorExtent nrFeatureExtent { RenderWidth(), RenderHeight() };
     // Specialized schedules own the two seams but keep the same per-feature shader/history lifetime.
-    const bool specializedNr =
-        NeuralRendering && NeuralRendering->ProcessSeam(InCommandList, InParameters, true, timingQueue,
-                                                        rayReconstruction, submissionEpoch, interop, GetFeatureFlags());
+    const bool specializedNr = NeuralRendering && NeuralRendering->ProcessSeam(
+                                                      InCommandList, InParameters, true, timingQueue, rayReconstruction,
+                                                      submissionEpoch, interop, GetFeatureFlags(), nrFeatureExtent);
     // Decide from accepted private work, not the requested mode. Early denoiser warmup or
     // unsupported inputs retain ordinary NR. Once private NR owns its model initialization,
     // do not rebuild that shared history back to the ordinary placement in the same frame.
     DlssNr_Dx12::DenoiseFirstHandoff denoiseHandoff {};
-    if (NeuralRendering && !specializedNr && !interop && !useOutputScaling &&
-        Config::Instance()->DlssNrEnabled.value_or_default() &&
-        Config::Instance()->DlssNrDenoiseFirst.value_or_default() && DlssNr::CanRunBeforeUpscale_Dx12(InParameters))
+    if (NeuralRendering && !specializedNr && !interop && !useOutputScaling && DlssNr::OwnNrEnabled() &&
+        Config::Instance()->DlssNrDenoiseFirst.value_or_default() &&
+        DlssNr::CanRunBeforeUpscale_Dx12(InParameters, nrFeatureExtent))
         denoiseHandoff = NeuralRendering->DenoiseFirstBefore(InCommandList, InParameters, GetFeatureFlags(),
                                                              timingQueue, rayReconstruction, submissionEpoch);
     const bool denoiseFirst = denoiseHandoff.color || denoiseHandoff.replaceOutput || denoiseHandoff.modelEvaluated ||
                               denoiseHandoff.modelAttempted;
-    const bool nrBeforeUpscale =
-        NeuralRendering && !specializedNr && !denoiseFirst && Config::Instance()->DlssNrEnabled.value_or_default() &&
-        Config::Instance()->DlssNrRunBeforeSr.value_or_default() && DlssNr::CanRunBeforeUpscale_Dx12(InParameters);
+    const bool nrBeforeUpscale = NeuralRendering && !specializedNr && !denoiseFirst && DlssNr::OwnNrEnabled() &&
+                                 Config::Instance()->DlssNrRunBeforeSr.value_or_default() &&
+                                 DlssNr::CanRunBeforeUpscale_Dx12(InParameters, nrFeatureExtent);
 
     // Order is important as that's the order of shader dispatch
     ShaderPipeline_Dx12 pipeline;
+    bool postNrPending = false;
 
     if (useOutputScaling)
     {
@@ -262,12 +287,22 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
               } });
     }
 
-    if (NeuralRendering && !specializedNr && !nrBeforeUpscale && !denoiseFirst &&
-        Config::Instance()->DlssNrEnabled.value_or_default())
+    if (NeuralRendering && !specializedNr && !nrBeforeUpscale && !denoiseFirst && DlssNr::OwnNrEnabled())
     {
         LOG_DEBUG("IFeature_Dx12: Scheduling DLSS-NR post-upscale pass in pipeline");
-        pipeline.push_back(MakeDlssNrPass(*NeuralRendering, Device, InCommandList, InParameters, false,
-                                          GetFeatureFlags(), timingQueue, interop, rayReconstruction, submissionEpoch));
+        auto nrPass = MakeDlssNrPass(*NeuralRendering, Device, InCommandList, InParameters, false, GetFeatureFlags(),
+                                     timingQueue, interop, rayReconstruction, submissionEpoch,
+                                     useOutputScaling ? DlssNr::ColorExtent { DisplayWidth(), DisplayHeight() }
+                                                      : DlssNr::ColorExtent {},
+                                     upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD, nrFeatureExtent);
+        auto nrDispatch = std::move(nrPass.Dispatch);
+        nrPass.Dispatch = [&, nrDispatch = std::move(nrDispatch)](ID3D12Resource* input, ID3D12Resource* output)
+        {
+            postNrPending = false;
+            return nrDispatch(input, output);
+        };
+        postNrPending = true;
+        pipeline.push_back(std::move(nrPass));
     }
 
     if (Magnifier->ShouldRun())
@@ -321,12 +356,17 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     if (diagnoseNr)
         NeuralRendering->DiagnosePipeline(0, InCommandList, InParameters, originalColor, GetFeatureFlags(),
                                           rayReconstruction);
+    bool ordinaryNrInputPrepared = false;
     if (nrBeforeUpscale)
     {
         LOG_DEBUG("IFeature_Dx12: Evaluating DLSS-NR pre-SR input preparation");
-        if (auto* nrInput = PrepareDlssNrInput(*NeuralRendering, Device, InCommandList, InParameters, GetFeatureFlags(),
-                                               timingQueue, interop, rayReconstruction, submissionEpoch))
+        if (auto* nrInput =
+                PrepareDlssNrInput(*NeuralRendering, Device, InCommandList, InParameters, GetFeatureFlags(),
+                                   timingQueue, interop, rayReconstruction, submissionEpoch, nrFeatureExtent))
+        {
             SetUpscalerResource_Dx12(InParameters, NVSDK_NGX_Parameter_Color, nrInput);
+            ordinaryNrInputPrepared = true;
+        }
         else
             LOG_WARN("IFeature_Dx12: PrepareDlssNrInput returned nullptr; continuing with original color");
     }
@@ -340,7 +380,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     const int denoiseGameRoute =
         denoiseHandoff.color || denoiseHandoff.replaceOutput
             ? std::clamp(Config::Instance()->DlssNrDenoiseFirstStep.value_or_default(), 0, 2) + 1
-            : 0;
+            : (ordinaryNrInputPrepared ? 4 : 0);
     const bool resetGameHistory = denoiseGameRoute != _denoiseGameRoute;
     const bool evalResult = [&]
     {
@@ -352,9 +392,21 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
             bool active = false;
             unsigned reset = 0;
             bool overrideReset = false;
-            RestoreParameters(NVSDK_NGX_Parameter* p, bool zero, bool resetHistory)
+            ID3D12Resource* motion = nullptr;
+            ID3D12Resource* rrMotion = nullptr;
+            bool overrideMotion = false;
+            RestoreParameters(NVSDK_NGX_Parameter* p, bool zero, bool resetHistory, ID3D12Resource* cleanMotion)
                 : params(p), overrideReset(resetHistory)
             {
+                overrideMotion = cleanMotion != nullptr;
+                if (overrideMotion)
+                {
+                    motion = GetUpscalerResource_Dx12(params, NVSDK_NGX_Parameter_MotionVectors);
+                    rrMotion = GetUpscalerResource_Dx12(params, "DLSSD.MotionVectors");
+                    SetUpscalerResource_Dx12(params, NVSDK_NGX_Parameter_MotionVectors, cleanMotion);
+                    if (rrMotion)
+                        SetUpscalerResource_Dx12(params, "DLSSD.MotionVectors", cleanMotion);
+                }
                 if (overrideReset)
                 {
                     params->Get(NVSDK_NGX_Parameter_Reset, &reset);
@@ -370,6 +422,12 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
             }
             ~RestoreParameters()
             {
+                if (overrideMotion)
+                {
+                    SetUpscalerResource_Dx12(params, NVSDK_NGX_Parameter_MotionVectors, motion);
+                    if (rrMotion)
+                        SetUpscalerResource_Dx12(params, "DLSSD.MotionVectors", rrMotion);
+                }
                 if (overrideReset)
                     params->Set(NVSDK_NGX_Parameter_Reset, reset);
                 if (active)
@@ -378,7 +436,8 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
                     params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, y);
                 }
             }
-        } restoreParameters { InParameters, denoiseHandoff.zeroJitter, resetGameHistory };
+        } restoreParameters { InParameters, denoiseHandoff.zeroJitter, resetGameHistory || denoiseHandoff.resetHistory,
+                              denoiseHandoff.motion };
         return EvaluateInternal(InCommandList, InParameters);
     }();
     UpscalerTime->End(InCommandList);
@@ -399,29 +458,22 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
     SetUpscalerResource_Dx12(InParameters, NVSDK_NGX_Parameter_Color, originalColor);
 
     if (!evalResult)
+    {
+        if (postNrPending)
+            ResetAbortedNeuralRenderingHistory();
         return false;
+    }
 
     if (!DispatchShaderPipeline(pipeline))
+    {
+        if (postNrPending)
+            ResetAbortedNeuralRenderingHistory();
         return true;
+    }
 
     // imgui
     if (!Config::Instance()->OverlayMenu.value_or_default() && _frameCount > 30)
-    {
-        if (Imgui != nullptr && Imgui.get() != nullptr)
-        {
-            if (Imgui->IsHandleDifferent())
-            {
-                Imgui.reset();
-            }
-            else
-                Imgui->Render(InCommandList, paramOutput);
-        }
-        else
-        {
-            if (Imgui == nullptr || Imgui.get() == nullptr)
-                Imgui = std::make_unique<Menu_Dx12>(GetForegroundWindow(), Device);
-        }
-    }
+        RenderImgui(InCommandList, paramOutput);
 
     return evalResult;
 }
@@ -429,6 +481,9 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 std::optional<double> IFeature_Dx12::ReadUpscalerTime(void* commandQueueVoid)
 {
     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
+
+    if (!commandQueue || !UpscalerTime || !RCAS || !OutputScaler)
+        return std::nullopt;
 
     lastUpscalerTime = UpscalerTime->ReadGpuTime(commandQueue);
     lastRcasTime = RCAS->ReadGpuTime(commandQueue);
@@ -442,6 +497,8 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
 
     detailedGpuTimes.clear();
+    if (!commandQueue || !RCAS || !OutputScaler || !Magnifier)
+        return;
 
     // Do not call ReadGpuTime twice for shaders
     if (lastUpscalerTime)
@@ -459,10 +516,55 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
         detailedGpuTimes.emplace_back(DetailedGpuTime { Magnifier->Name(), magnifierTime.value(), false });
 }
 
-IFeature_Dx12::IFeature_Dx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters) {}
+void IFeature_Dx12::CollectImgui()
+{
+    // Called under ImguiMutex. GPU completion alone is insufficient: an app may
+    // replay a closed command list until Reset or destruction discards it.
+    if (RetiredImgui && Menu_Dx12::GpuIdle())
+        RetiredImgui.reset();
+}
+
+void IFeature_Dx12::RetireImgui()
+{
+    if (Imgui)
+        RetiredImgui = std::move(Imgui);
+    CollectImgui();
+}
+
+void IFeature_Dx12::RenderImgui(ID3D12GraphicsCommandList* commands, ID3D12Resource* output)
+{
+    std::lock_guard lock(ImguiMutex);
+    CollectImgui();
+    if (Imgui && (Imgui->IsHandleDifferent() || !Imgui->Fits(Device, output->GetDesc().Format)))
+        RetireImgui();
+    // ImGui has one global renderer backend. Never initialize its replacement
+    // while a retired backend still owns GPU resources or replayable commands.
+    if (!Imgui && !RetiredImgui)
+        Imgui = std::make_unique<Menu_Dx12>(Util::GetProcessWindow(), Device);
+    if (Imgui)
+        Imgui->Render(commands, output);
+}
+
+IFeature_Dx12::IFeature_Dx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters)
+{
+    std::lock_guard lock(ImguiMutex);
+    ++LiveFeatures;
+}
 
 IFeature_Dx12::~IFeature_Dx12()
 {
+    {
+        std::lock_guard lock(ImguiMutex);
+        --LiveFeatures;
+        if (State::Instance().isShuttingDown)
+        {
+            // Do not invoke ImGui/D3D destructors under the loader lock.
+            Imgui.release();
+            RetiredImgui.release();
+        }
+        else if (LiveFeatures == 0)
+            RetireImgui();
+    }
     if (State::Instance().isShuttingDown)
     {
         // Returning alone still runs unique_ptr destructors under the loader lock.
@@ -475,7 +577,6 @@ IFeature_Dx12::~IFeature_Dx12()
         return;
     }
 
-    Imgui.reset();
     OutputScaler.reset();
     RCAS.reset();
     Bias.reset();

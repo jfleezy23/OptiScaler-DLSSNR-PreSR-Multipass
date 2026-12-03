@@ -18,8 +18,12 @@ void ExposureConstants(DlssNrConstants& c, const ConfigType& config, unsigned so
     c.ExposureTrim = std::isfinite(trim) ? std::clamp(trim, 0.001f, 1000.0f) : 1.0f;
     const float protection = config.DlssNrAutoExposureHighlightProtection.value_or_default();
     c.ExposureProtection = std::isfinite(protection) ? std::clamp(protection, 0.0f, 100.0f) : 0.0f;
-    std::istringstream text(source == 3 ? config.DlssNrAutoExposureTrimAnchors.value_or_default()
-                                        : config.DlssNrExposureTrimAnchors.value_or_default());
+    const std::string anchorText = source == 3 ? config.DlssNrAutoExposureTrimAnchors.value_or_default()
+                                               : config.DlssNrExposureTrimAnchors.value_or_default();
+    c.ExposureAnchorCount = 0;
+    if (anchorText.empty())
+        return;
+    std::istringstream text(anchorText);
     std::array<std::pair<float, float>, 8> anchors {};
     unsigned count = 0;
     float point, value;

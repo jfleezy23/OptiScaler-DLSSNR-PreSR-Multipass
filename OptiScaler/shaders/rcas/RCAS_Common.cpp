@@ -2,6 +2,26 @@
 
 #include "RCAS_Common.h"
 
+namespace
+{
+template <typename Constants> void FillMotionMapping(Constants& constants)
+{
+    const bool valid = constants.MotionWidth > 0 && constants.MotionHeight > 0 && constants.OutputWidth > 0 &&
+                       constants.OutputHeight > 0;
+    const bool sameExtent =
+        valid && constants.MotionWidth == constants.OutputWidth && constants.MotionHeight == constants.OutputHeight;
+    constants.DynamicSharpenEnabled = valid && Config::Instance()->MotionSharpnessEnabled.value_or_default();
+    constants.DisplaySizeMV = sameExtent;
+    constants.MotionTextureScaleX = 1.0f;
+    constants.MotionTextureScaleY = 1.0f;
+    if (valid && !sameExtent)
+    {
+        constants.MotionTextureScaleX = static_cast<float>(constants.MotionWidth) / constants.OutputWidth;
+        constants.MotionTextureScaleY = static_cast<float>(constants.MotionHeight) / constants.OutputHeight;
+    }
+}
+} // namespace
+
 void RCAS_Common::FillMotionConstants(InternalConstants& OutConstants, const RcasConstants& InConstants)
 {
     if (Config::Instance()->ContrastEnabled.value_or_default())
@@ -13,18 +33,11 @@ void RCAS_Common::FillMotionConstants(InternalConstants& OutConstants, const Rca
     OutConstants.MvScaleX = InConstants.MvScaleX;
     OutConstants.MvScaleY = InConstants.MvScaleY;
 
-    OutConstants.DisplaySizeMV = OutConstants.MotionWidth == OutConstants.OutputWidth ? 1 : 0;
-
-    OutConstants.DynamicSharpenEnabled = Config::Instance()->MotionSharpnessEnabled.value_or_default() ? 1 : 0;
+    FillMotionMapping(OutConstants);
     OutConstants.MotionSharpness = Config::Instance()->MotionSharpness.value_or_default();
     OutConstants.Debug = Config::Instance()->MotionSharpnessDebug.value_or_default() ? 1 : 0;
     OutConstants.Threshold = Config::Instance()->MotionThreshold.value_or_default();
     OutConstants.ScaleLimit = Config::Instance()->MotionScaleLimit.value_or_default();
-
-    if (OutConstants.DisplaySizeMV)
-        OutConstants.MotionTextureScale = 1.0f;
-    else
-        OutConstants.MotionTextureScale = (float) OutConstants.MotionWidth / (float) OutConstants.OutputWidth;
 }
 
 void RCAS_Common::FillMotionConstants(InternalConstantsDA& OutConstants, const RcasConstants& InConstants)
@@ -33,7 +46,7 @@ void RCAS_Common::FillMotionConstants(InternalConstantsDA& OutConstants, const R
     OutConstants.MvScaleX = InConstants.MvScaleX;
     OutConstants.MvScaleY = InConstants.MvScaleY;
 
-    OutConstants.DynamicSharpenEnabled = Config::Instance()->MotionSharpnessEnabled.value_or_default() ? 1 : 0;
+    FillMotionMapping(OutConstants);
     OutConstants.Debug = Config::Instance()->MotionSharpnessDebug.value_or_default() ? 3 : 0;
     OutConstants.MotionSharpness = Config::Instance()->MotionSharpness.value_or_default();
     OutConstants.MotionThreshold = Config::Instance()->MotionThreshold.value_or_default();
@@ -50,13 +63,7 @@ void RCAS_Common::FillMotionConstants(InternalConstantsDA& OutConstants, const R
     OutConstants.DepthLinearB = InConstants.CameraFar;
     OutConstants.DepthLinearC = InConstants.CameraFar - InConstants.CameraNear;
 
-    OutConstants.DepthTextureScale = (float) OutConstants.DepthWidth / (float) OutConstants.OutputWidth;
+    OutConstants.DepthTextureScale =
+        OutConstants.OutputWidth > 0 ? static_cast<float>(OutConstants.DepthWidth) / OutConstants.OutputWidth : 1.0f;
     OutConstants.ClampOutput = Config::Instance()->DAClampOutput.value_or(InConstants.IsHdr) ? 0 : 1;
-
-    OutConstants.DisplaySizeMV = OutConstants.MotionWidth == OutConstants.OutputWidth ? 1 : 0;
-
-    if (OutConstants.DisplaySizeMV)
-        OutConstants.MotionTextureScale = 1.0f;
-    else
-        OutConstants.MotionTextureScale = (float) OutConstants.MotionWidth / (float) OutConstants.OutputWidth;
 }

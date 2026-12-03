@@ -137,7 +137,7 @@ Dx11wDx12SC::Dx11wDx12SC(IDXGISwapChain* real, IDXGISwapChain4* fgSC, ID3D11Devi
 
 Dx11wDx12SC::~Dx11wDx12SC()
 {
-    MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    MenuOverlayDx::CleanupRenderTarget(true, _handle, _fgSwapChain);
     _ReleaseInteropObjects();
 
     SafeRelease(_real4);
@@ -234,6 +234,7 @@ ULONG STDMETHODCALLTYPE Dx11wDx12SC::Release()
 
     if (ret == 0)
     {
+        DlssNr::InvalidateDx11FinishedPresentation();
         if (State::Instance().currentSwapchain == this)
             State::Instance().currentSwapchain = nullptr;
 
@@ -293,6 +294,11 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::GetDevice(REFIID riid, void** ppDevice)
 
 HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
 {
+    return PresentFrame(SyncInterval, Flags, true);
+}
+
+HRESULT Dx11wDx12SC::PresentFrame(UINT SyncInterval, UINT Flags, bool wholePicture)
+{
     if (_real == nullptr || _fgSwapChain == nullptr)
         return DXGI_ERROR_DEVICE_REMOVED;
 
@@ -302,32 +308,45 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
     if ((Flags & DXGI_PRESENT_TEST) != 0)
         return _real->Present(SyncInterval, Flags);
 
+    const auto dx11Frame = State::Instance().currentWrappedSwapchain == this
+                               ? DlssNr::TakeDx11FinishedPicture(this, _dx11Device, wholePicture ? _handle : nullptr)
+                               : 0;
     if (!_InitInteropObjects())
         return DXGI_ERROR_DEVICE_REMOVED;
 
-    auto dx11Index = _GetDx11BackBufferIndexForPresent();
+    // The hidden chain is D3D11. Its writable-buffer identity rotates behind index zero.
+    constexpr UINT dx11Index = 0;
 
     if (!_RequestSharedBackBuffer(dx11Index))
         return DXGI_ERROR_DEVICE_REMOVED;
 
-    if (!_CopyDx11BackBufferToShared(dx11Index))
+    // D3D11 may overwrite this shared texture as soon as its copy is queued.
+    if (!_WaitForCopyAllocator(_currentFakeIndex) || !_CopyDx11BackBufferToShared(dx11Index))
         return DXGI_ERROR_DEVICE_REMOVED;
 
     if (!_WaitDx11ThenDx12())
         return DXGI_ERROR_DEVICE_REMOVED;
 
-    if (!_CopyDx11SharedToDx12FGBackBuffer(dx11Index))
+    ComPtr<ID3D12Resource> fgBackBuffer;
+    if (!_CopyDx11SharedToDx12FGBackBuffer(dx11Index, fgBackBuffer))
         return DXGI_ERROR_DEVICE_REMOVED;
 
-    if (!_WaitForInteropCopyOnPresentQueue())
+    const bool plainPresenter = FGHooks::IsDx12InteropPresentSC(_fgSwapChain);
+    const ComPtr<ID3D12CommandQueue> presentQueue(plainPresenter ? _dx12CommandQueue
+                                                  : _fg          ? _fg->GetCommandQueue()
+                                                                 : nullptr);
+    if (!_WaitForInteropCopyOnPresentQueue(presentQueue.Get()))
         return DXGI_ERROR_DEVICE_REMOVED;
 
     // The bridge has already copied the final DX11 image to this DX12 backbuffer.
     // Run on the presenting queue after its copy wait, including when FG is paused.
-    DlssNr::ApplyToFinishedPicture(_fgSwapChain, _fg->GetCommandQueue());
+    if (dx11Frame)
+        DlssNr::ApplyToDx11BridgePicture(_fgSwapChain, fgBackBuffer.Get(), presentQueue.Get(), dx11Frame, _handle);
+    else
+        DlssNr::ApplyToFinishedPicture(_fgSwapChain, presentQueue.Get());
+    fgBackBuffer.Reset();
 
-    const bool fgHookedPresenter =
-        State::Instance().currentFGSwapchain == _fgSwapChain && !FGHooks::IsDx12InteropPresentSC(_fgSwapChain);
+    const bool fgHookedPresenter = State::Instance().currentFGSwapchain == _fgSwapChain && !plainPresenter;
 
     // The game-facing DX11 swapchain is never presented in this wrapper.
     // For a plain external DX12 presenter, draw Opti's overlay here.
@@ -407,13 +426,15 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers(UINT BufferCount, UINT Widt
     LOG_DEBUG("Dx11wDx12SC ResizeBuffers: count {}, size {}x{}, format {}, flags {:X}", BufferCount, Width, Height,
               (UINT) NewFormat, SwapChainFlags);
 
+    if (State::Instance().currentWrappedSwapchain == this)
+        DlssNr::InvalidateDx11FinishedPresentation();
     if (!DlssNr::WaitForFinishedPicture())
         return DXGI_ERROR_DEVICE_REMOVED;
 
     if (!_WaitForCopyQueueIdle())
         LOG_WARN("continuing ResizeBuffers after copy fence wait failure");
 
-    MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    MenuOverlayDx::CleanupRenderTarget(true, _handle, _fgSwapChain);
     _ReleaseInteropBackBuffers();
 
     HRESULT realResult = _real != nullptr ? _real->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags)
@@ -508,8 +529,10 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::GetCoreWindow(REFIID refiid, void** ppUnk
 HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present1(UINT SyncInterval, UINT Flags,
                                                 const DXGI_PRESENT_PARAMETERS* pPresentParameters)
 {
-    UNREFERENCED_PARAMETER(pPresentParameters);
-    return Present(SyncInterval, Flags);
+    const bool wholePicture =
+        !pPresentParameters || (!pPresentParameters->DirtyRectsCount && !pPresentParameters->pScrollRect &&
+                                !pPresentParameters->pScrollOffset);
+    return PresentFrame(SyncInterval, Flags, wholePicture);
 }
 
 BOOL STDMETHODCALLTYPE Dx11wDx12SC::IsTemporaryMonoSupported(void)
@@ -624,13 +647,15 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers1(UINT BufferCount, UINT Wid
     LOG_DEBUG("Dx11wDx12SC ResizeBuffers1: count {}, size {}x{}, format {}, flags {:X}", BufferCount, Width, Height,
               (UINT) Format, SwapChainFlags);
 
+    if (State::Instance().currentWrappedSwapchain == this)
+        DlssNr::InvalidateDx11FinishedPresentation();
     if (!DlssNr::WaitForFinishedPicture())
         return DXGI_ERROR_DEVICE_REMOVED;
 
     if (!_WaitForCopyQueueIdle())
         LOG_WARN("continuing ResizeBuffers1 after copy fence wait failure");
 
-    MenuOverlayDx::CleanupRenderTarget(true, _handle);
+    MenuOverlayDx::CleanupRenderTarget(true, _handle, _fgSwapChain);
     _ReleaseInteropBackBuffers();
 
     HRESULT realResult = _real3 != nullptr ? _real3->ResizeBuffers1(BufferCount, Width, Height, Format, SwapChainFlags,
@@ -991,6 +1016,8 @@ bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot)
         return true;
 
     const auto completedValue = _copyFence->GetCompletedValue();
+    if (completedValue == UINT64_MAX)
+        return false;
     if (completedValue >= fenceValue)
         return true;
 
@@ -1013,7 +1040,7 @@ bool Dx11wDx12SC::_WaitForCopyAllocator(UINT slot)
     return true;
 }
 
-bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index)
+bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index, ComPtr<ID3D12Resource>& fgBackBuffer)
 {
     if (_copyAllocators.empty() || _copyCommandLists.empty() || _dx12CommandQueue == nullptr || _copyFence == nullptr ||
         _fgSwapChain == nullptr || _currentFakeIndex >= _openedDx11BackBuffers.size() ||
@@ -1026,9 +1053,6 @@ bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index)
     auto allocator = _copyAllocators[copySlot];
 
     if (allocator == nullptr)
-        return false;
-
-    if (!_WaitForCopyAllocator(copySlot))
         return false;
 
     auto result = allocator->Reset();
@@ -1048,7 +1072,6 @@ bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index)
     UINT fgIndex = _fgSwapChain->GetCurrentBackBufferIndex();
     LOG_DEBUG("dx11Index {}, fgIndex {}", dx11Index, fgIndex);
 
-    ID3D12Resource* fgBackBuffer = nullptr;
     result = _fgSwapChain->GetBuffer(fgIndex, IID_PPV_ARGS(&fgBackBuffer));
     if (FAILED(result) || fgBackBuffer == nullptr)
     {
@@ -1061,19 +1084,17 @@ bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index)
 
     TransitionResource(_copyCommandLists[copySlot], _openedDx11BackBuffers[copySlot], sourceBefore,
                        D3D12_RESOURCE_STATE_COPY_SOURCE);
-    TransitionResource(_copyCommandLists[copySlot], fgBackBuffer, D3D12_RESOURCE_STATE_PRESENT,
+    TransitionResource(_copyCommandLists[copySlot], fgBackBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT,
                        D3D12_RESOURCE_STATE_COPY_DEST);
 
-    _copyCommandLists[copySlot]->CopyResource(fgBackBuffer, _openedDx11BackBuffers[copySlot]);
+    _copyCommandLists[copySlot]->CopyResource(fgBackBuffer.Get(), _openedDx11BackBuffers[copySlot]);
 
-    TransitionResource(_copyCommandLists[copySlot], fgBackBuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+    TransitionResource(_copyCommandLists[copySlot], fgBackBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                        D3D12_RESOURCE_STATE_PRESENT);
     TransitionResource(_copyCommandLists[copySlot], _openedDx11BackBuffers[copySlot], D3D12_RESOURCE_STATE_COPY_SOURCE,
                        sourceBefore);
 
     _openedDx11BackBufferStates[copySlot] = D3D12_RESOURCE_STATE_COMMON;
-
-    fgBackBuffer->Release();
 
     result = _copyCommandLists[copySlot]->Close();
     if (FAILED(result))
@@ -1100,15 +1121,15 @@ bool Dx11wDx12SC::_CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index)
     return true;
 }
 
-bool Dx11wDx12SC::_WaitForInteropCopyOnPresentQueue()
+bool Dx11wDx12SC::_WaitForInteropCopyOnPresentQueue(ID3D12CommandQueue* queue)
 {
-    if (_fg == nullptr || _copyFence == nullptr)
+    if (!queue || _copyFence == nullptr)
         return false;
 
     if (_lastInteropCopyFenceValue == 0)
         return true;
 
-    auto result = _fg->GetCommandQueue()->Wait(_copyFence, _lastInteropCopyFenceValue);
+    auto result = queue->Wait(_copyFence, _lastInteropCopyFenceValue);
     if (FAILED(result))
     {
         LOG_ERROR("present queue Wait on interop copy fence failed: {:X}", (UINT) result);
@@ -1213,14 +1234,6 @@ void Dx11wDx12SC::_RefreshCachedSwapchainDesc()
     _bufferCount = ResolveBufferCount(_real, _real1);
     _bufferFormat = ResolveBufferFormat(_real, _real1);
     _currentFakeIndex = _bufferCount > 0 ? _currentFakeIndex : 0;
-}
-
-UINT Dx11wDx12SC::_GetDx11BackBufferIndexForPresent() const
-{
-    if (_real3 != nullptr)
-        return _real3->GetCurrentBackBufferIndex();
-
-    return _bufferCount > 0 ? _currentFakeIndex : 0;
 }
 
 void Dx11wDx12SC::_AdvanceFakeBackBufferIndex() { _currentFakeIndex = (_currentFakeIndex + 1) % _bufferCount; }

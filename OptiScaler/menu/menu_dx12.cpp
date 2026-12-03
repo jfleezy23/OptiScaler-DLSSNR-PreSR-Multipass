@@ -1,10 +1,12 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "menu_dx12.h"
 
 #include <d3dx/d3dx12.h>
 
 #include "Config.h"
 #include "menu_common.h"
+#include <resource_tracking/ResTrack_dx12.h>
+#include <atomic>
 #include <imgui/imgui_impl_dx12.h>
 #include <imgui/imgui_impl_win32.h>
 
@@ -39,13 +41,14 @@ struct ImGui_ImplDX12_Data
 };
 
 static DescriptorHeapAllocator g_pd3dSrvDescHeapAlloc;
+static std::atomic<bool> g_menuGpuUsed { false };
 
 bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outTexture)
 {
     if (Config::Instance()->OverlayMenu.value_or_default())
         return false;
 
-    if (pCmdList == nullptr || outTexture == nullptr)
+    if (pCmdList == nullptr || outTexture == nullptr || !IsInited() || !_rtvDescHeap || !_srvDescHeap)
         return false;
 
     frameCounter++;
@@ -55,7 +58,8 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
 
     auto outDesc = outTexture->GetDesc();
 
-    CreateRenderTarget(outDesc);
+    if (!CreateRenderTarget(outDesc))
+        return false;
 
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
@@ -71,10 +75,11 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
         queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
         queueDesc.NodeMask = 1;
         HRESULT hr = _device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&initInfo.CommandQueue));
-        IM_ASSERT(SUCCEEDED(hr));
+        if (FAILED(hr))
+            return false;
 
         initInfo.NumFramesInFlight = 2;
-        initInfo.RTVFormat = outDesc.Format;
+        initInfo.RTVFormat = TranslateTypelessFormats(outDesc.Format);
         initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
         initInfo.SrvDescriptorHeap = _srvDescHeap;
         initInfo.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle,
@@ -90,17 +95,22 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
             ImGui::GetCurrentContext() ? (ImGui_ImplDX12_Data*) ImGui::GetIO().BackendRendererUserData : nullptr;
         if (bd)
             bd->commandQueueOwned = true;
+        else
+            SAFE_RELEASE(initInfo.CommandQueue);
+        if (_dx12Init)
+            _format = initInfo.RTVFormat;
     }
 
     if (!_dx12Init)
         return false;
 
-    frameCounter++;
+    if (!RecordGpuUse(pCmdList))
+        return false;
 
     auto backbuf = frameCounter % 2;
 
     D3D12_RENDER_TARGET_VIEW_DESC rtDesc = {};
-    rtDesc.Format = outDesc.Format;
+    rtDesc.Format = TranslateTypelessFormats(outDesc.Format);
     rtDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 
     if ((outDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) > 0)
@@ -180,6 +190,8 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
 
         bufferBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         bufferBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barriers[0] = bufferBarrier;
+        barriers[1] = outBarrier;
         pCmdList->ResourceBarrier(2, barriers);
 
         // Copy back buffer to out
@@ -191,7 +203,15 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
 
         outBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         outBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barriers[0] = bufferBarrier;
+        barriers[1] = outBarrier;
         pCmdList->ResourceBarrier(2, barriers);
+    }
+    else
+    {
+        outBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        outBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        pCmdList->ResourceBarrier(1, &outBarrier);
     }
 
     return true;
@@ -200,6 +220,10 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
 Menu_Dx12::Menu_Dx12(HWND handle, ID3D12Device* pDevice) : MenuDxBase(handle), _device(pDevice)
 {
     if (Config::Instance()->OverlayMenu.value_or_default())
+        return;
+
+    // Observe legacy-menu work even when NR/FG themselves are disabled.
+    if (!ResTrack_Dx12::HookLateNrQueue(pDevice))
         return;
 
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc = {};
@@ -246,12 +270,12 @@ Menu_Dx12::~Menu_Dx12()
 {
     // g_pd3dSrvDescHeapAlloc.Destroy(); // Can cause a crash on app close, unsure why
 
-    if (!_dx12Init)
-        return;
-
-    // On shutting down don't invalidate device objects
-    ImGui_ImplDX12_Shutdown(true, !State::Instance().isShuttingDown);
-    MenuCommon::Shutdown();
+    if (_dx12Init)
+    {
+        // The owner only destroys this backend once its tracked work is idle.
+        ImGui_ImplDX12_Shutdown(true, !State::Instance().isShuttingDown);
+        MenuCommon::Shutdown();
+    }
 
     SAFE_RELEASE(_rtvDescHeap);
     SAFE_RELEASE(_srvDescHeap);
@@ -259,21 +283,17 @@ Menu_Dx12::~Menu_Dx12()
     SAFE_RELEASE(_renderTargetResource[1]);
 }
 
-void Menu_Dx12::CreateRenderTarget(const D3D12_RESOURCE_DESC& InDesc)
+bool Menu_Dx12::CreateRenderTarget(const D3D12_RESOURCE_DESC& InDesc)
 {
-    if (_renderTargetResource[0] != nullptr)
+    const auto format = TranslateTypelessFormats(InDesc.Format);
+    if (_renderTargetResource[0] && _renderTargetResource[1])
     {
         auto rtDesc = _renderTargetResource[0]->GetDesc();
-
-        if (InDesc.Width != rtDesc.Width || InDesc.Height != rtDesc.Height || InDesc.Format != rtDesc.Format)
-        {
-            SAFE_RELEASE(_renderTargetResource[0]);
-            SAFE_RELEASE(_renderTargetResource[1]);
-        }
-        else
-            return;
+        if (InDesc.Width == rtDesc.Width && InDesc.Height == rtDesc.Height && format == rtDesc.Format)
+            return true;
     }
 
+    ID3D12Resource* replacements[2] = {};
     for (UINT i = 0; i < 2; ++i)
     {
         D3D12_RESOURCE_DESC desc = {};
@@ -282,7 +302,7 @@ void Menu_Dx12::CreateRenderTarget(const D3D12_RESOURCE_DESC& InDesc)
         desc.Height = InDesc.Height;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
-        desc.Format = TranslateTypelessFormats(InDesc.Format);
+        desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.SampleDesc.Quality = 0;
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -290,21 +310,124 @@ void Menu_Dx12::CreateRenderTarget(const D3D12_RESOURCE_DESC& InDesc)
 
         D3D12_HEAP_PROPERTIES heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
 
-        ID3D12Resource* renderTarget;
-        auto result =
-            _device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                                             D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&renderTarget));
+        auto result = _device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                       D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                       IID_PPV_ARGS(&replacements[i]));
 
-        if (result == S_OK)
+        if (FAILED(result))
         {
-            renderTarget->SetName(L"Imgui_Dx12_renderTarget");
-
-            D3D12_RENDER_TARGET_VIEW_DESC rtDesc = {};
-            rtDesc.Format = InDesc.Format;
-            rtDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-
-            _device->CreateRenderTargetView(renderTarget, &rtDesc, _renderTargetDescriptor[i]);
-            _renderTargetResource[i] = renderTarget;
+            SAFE_RELEASE(replacements[0]);
+            SAFE_RELEASE(replacements[1]);
+            return false;
         }
+        replacements[i]->SetName(L"Imgui_Dx12_renderTarget");
     }
+
+    try
+    {
+        // Extra COM references make even a throwing retirement/collection safe:
+        // members still own the old pair until the full replacement is ready.
+        const auto retain = [](ID3D12Resource* resource)
+        {
+            if (resource)
+                resource->AddRef();
+            return std::shared_ptr<ID3D12Resource>(resource,
+                                                   [](ID3D12Resource* held)
+                                                   {
+                                                       if (held)
+                                                           held->Release();
+                                                   });
+        };
+        auto first = retain(_renderTargetResource[0]);
+        auto second = retain(_renderTargetResource[1]);
+        Lifetime().Retire([first, second] {});
+        Lifetime().BeginGeneration();
+    }
+    catch (...)
+    {
+        SAFE_RELEASE(replacements[0]);
+        SAFE_RELEASE(replacements[1]);
+        return false;
+    }
+
+    for (UINT i = 0; i < 2; ++i)
+    {
+        SAFE_RELEASE(_renderTargetResource[i]);
+        _renderTargetResource[i] = replacements[i];
+        D3D12_RENDER_TARGET_VIEW_DESC rtDesc = {};
+        rtDesc.Format = format;
+        rtDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        _device->CreateRenderTargetView(replacements[i], &rtDesc, _renderTargetDescriptor[i]);
+    }
+    return true;
+}
+
+DlssNr::GpuLifetime& Menu_Dx12::Lifetime()
+{
+    // Application recordings may outlive feature owners and DLL teardown.
+    static auto* lifetime = new DlssNr::GpuLifetime;
+    return *lifetime;
+}
+
+bool Menu_Dx12::RecordGpuUse(ID3D12GraphicsCommandList* commands) noexcept
+{
+    try
+    {
+        g_menuGpuUsed.store(true, std::memory_order_release);
+        Lifetime().Record(commands);
+        return true;
+    }
+    catch (...)
+    {
+        return false; // No menu GPU commands have been emitted yet.
+    }
+}
+
+DlssNr::GpuSubmission Menu_Dx12::BeginGpuSubmission(UINT count, ID3D12CommandList* const* lists) noexcept
+{
+    if (!g_menuGpuUsed.load(std::memory_order_acquire))
+        return {};
+    try
+    {
+        return Lifetime().BeginSubmission(count, lists);
+    }
+    catch (...)
+    {
+        // BeginSubmission quarantines matching recordings before propagating.
+        return {};
+    }
+}
+
+void Menu_Dx12::ResetGpuRecording(ID3D12CommandList* commands) noexcept
+{
+    if (!g_menuGpuUsed.load(std::memory_order_acquire))
+        return;
+    try
+    {
+        Lifetime().ResetRecording(commands);
+    }
+    catch (...)
+    {
+        // Incomplete collection cannot authorize destruction.
+    }
+}
+
+bool Menu_Dx12::GpuIdle() noexcept
+{
+    if (!g_menuGpuUsed.load(std::memory_order_acquire))
+        return true;
+    try
+    {
+        return Lifetime().Idle();
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool Menu_Dx12::Fits(ID3D12Device* device, DXGI_FORMAT format) const
+{
+    return IsInited() && _rtvDescHeap && _srvDescHeap && _device == device &&
+           (_format == DXGI_FORMAT_UNKNOWN || _format == TranslateTypelessFormats(format));
 }

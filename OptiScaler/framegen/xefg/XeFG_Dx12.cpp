@@ -379,8 +379,8 @@ bool XeFG_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQu
 
     if (Config::Instance()->ForceXeLL.value_or_default())
         params.maxInterpolatedFrames = 1;
-
-    params.maxInterpolatedFrames = intTarget;
+    else
+        params.maxInterpolatedFrames = intTarget;
 
     params.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_NONE;
 
@@ -545,8 +545,8 @@ bool XeFG_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue* cmdQ
 
     if (Config::Instance()->ForceXeLL.value_or_default())
         params.maxInterpolatedFrames = 1;
-
-    params.maxInterpolatedFrames = intTarget;
+    else
+        params.maxInterpolatedFrames = intTarget;
 
     params.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_NONE;
 
@@ -1075,11 +1075,30 @@ bool XeFG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount)
 
     if (interpolatedFrameCount == 0)
     {
+        if (_swapChainContext != nullptr)
+        {
+            auto setEnabled = XeFGProxy::SetEnabled();
+            if (setEnabled == nullptr)
+            {
+                LOG_ERROR("XeFG cannot enter passthrough: SetEnabled is unavailable");
+                return false;
+            }
+            const auto result = setEnabled(_swapChainContext, false);
+            if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            {
+                LOG_ERROR("XeFG SetEnabled(false) error: {} ({})", magic_enum::enum_name(result),
+                          static_cast<int>(result));
+                return false;
+            }
+        }
+
         _passthrough = true;
         _framesToInterpolate = 0;
         _needResetHistory = true;
+        _isActive = false;
+        ClearAllResourceReady();
 
-        LOG_DEBUG("XeFG entered warm passthrough mode (framesToInterpolate=0)");
+        LOG_DEBUG("XeFG entered warm passthrough mode (framesToInterpolate=0, enabled=false)");
         return true;
     }
 

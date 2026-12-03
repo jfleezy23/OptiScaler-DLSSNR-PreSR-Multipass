@@ -3,6 +3,7 @@
 #include <Logger.h>
 
 #include "DLSSFeature_Vk.h"
+#include <upscalers/ScopedNgxDimensionRestoration.h>
 
 bool DLSSFeatureVk::InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter* InParameters)
 {
@@ -42,6 +43,7 @@ bool DLSSFeatureVk::InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter*
 
         if (NVNGXProxy::VULKAN_CreateFeature() != nullptr)
         {
+            ScopedNgxDimensionRestoration restoreDimensions(InParameters);
             ProcessInitParams(InParameters);
 
             _p_dlssHandle = &_dlssHandle;

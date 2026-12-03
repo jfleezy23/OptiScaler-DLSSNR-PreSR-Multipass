@@ -38,7 +38,7 @@ class RCAS_Common
         int MotionHeight;
 
         float MotionSharpness;
-        float MotionTextureScale;
+        float MotionTextureScaleX;
         float MvScaleX;
         float MvScaleY;
         float Threshold;
@@ -46,6 +46,7 @@ class RCAS_Common
 
         int OutputWidth;
         int OutputHeight;
+        float MotionTextureScaleY;
     };
 
     struct alignas(256) InternalConstantsDA
@@ -67,7 +68,7 @@ class RCAS_Common
         int Debug;
 
         float MotionSharpness;
-        float MotionTextureScale;
+        float MotionTextureScaleX;
         float MvScaleX;
         float MvScaleY;
         float MotionThreshold;
@@ -83,6 +84,7 @@ class RCAS_Common
         int MotionHeight;
         int DepthWidth;
         int DepthHeight;
+        float MotionTextureScaleY;
     };
 
     void FillMotionConstants(InternalConstants& OutConstants, const RcasConstants& InConstants);

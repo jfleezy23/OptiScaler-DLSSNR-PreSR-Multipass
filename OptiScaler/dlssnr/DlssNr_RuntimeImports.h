@@ -11,10 +11,11 @@ struct Slot
 {
     void** address;
     bool wide;
+    bool procAddress = false;
 };
 
 // Inspect the loaded image, not file offsets. Import RVAs may move between runtime builds.
-inline bool Find(std::span<unsigned char> image, std::vector<Slot>& slots)
+inline bool Find(std::span<unsigned char> image, std::vector<Slot>& slots, bool includeProcAddress = false)
 {
     slots.clear();
     auto range = [&](size_t offset, size_t length)
@@ -68,11 +69,22 @@ inline bool Find(std::span<unsigned char> image, std::vector<Slot>& slots)
             if (!end)
                 return false;
             const std::string_view imported(name, end - name);
-            if (imported == "GetModuleFileNameW" || imported == "GetModuleFileNameA")
+            bool procAddress = false;
+            if (includeProcAddress && imported == "GetProcAddress")
+            {
+                if (!descriptor->Name || !range(descriptor->Name, 1))
+                    return false;
+                const auto* library = reinterpret_cast<const char*>(image.data() + descriptor->Name);
+                if (!memchr(library, 0, image.size() - descriptor->Name))
+                    return false;
+                procAddress = _stricmp(library, "KERNEL32.dll") == 0;
+            }
+            if (procAddress || imported == "GetModuleFileNameW" || imported == "GetModuleFileNameA")
             {
                 if (slotOffset % alignof(void*))
                     return false;
-                found.push_back({ reinterpret_cast<void**>(image.data() + slotOffset), imported.back() == 'W' });
+                found.push_back(
+                    { reinterpret_cast<void**>(image.data() + slotOffset), imported.back() == 'W', procAddress });
             }
         }
     }

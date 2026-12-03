@@ -1,8 +1,10 @@
 ﻿#include "pch.h"
 #include "DlssNr_MenuSections.h"
+#include "DlssNr_Fp8Trial.h"
 #include "DlssNr_Placement.h"
 #include "DlssNr_Status.h"
 #include <shaders/dlssnr/DlssNr_Spatial.h>
+#include <shaders/dlssnr/DlssNr_Common.h>
 #include <Config.h>
 #include <menu/menu_common.h>
 #include <algorithm>
@@ -83,8 +85,8 @@ static void RenderSpatial(Config* config)
     if (!config->DlssNrSpatialCompression.value_or_default())
         return;
 
-    const auto feature = State::Instance().currentFeature;
-    const bool nativeVk = feature && feature->Api() == API::Vulkan && !feature->IsWithDx12();
+    const auto feature = State::Instance().ReadCurrentFeatureMenu();
+    const bool nativeVk = feature && feature->api == API::Vulkan && !feature->withDx12;
     const auto status = ReadStatus(nativeVk ? Backend::Vulkan : Backend::Dx12);
     if (!status.spatialStatus.empty())
         ImGui::TextWrapped("%s", status.spatialStatus.c_str());
@@ -179,18 +181,49 @@ void RenderInput(Config* config)
 
         ImGui::BeginDisabled(!reduced);
 
-        static const char* enlargeNames[] = { "Classic", "Matched residual", "Matched residual + DLSS",
-                                              "Lighting + colour", "Lighting + colour + DLSS" };
-        int enlarge = (int) std::min(config->DlssNrTransfer.value_or_default(), 4u);
+        static const char* enlargeNames[] = {
+            "Classic",           "Matched residual",         "Matched residual + DLSS",
+            "Lighting + colour", "Lighting + colour + DLSS", "Superior Scaling (private)",
+            "F5 guided residual"
+        };
+        const auto selectedTransfer = config->DlssNrTransfer.value_or_default();
+        int enlarge = selectedTransfer == kDlssNrF5GuidedTransfer ? 6
+                      : selectedTransfer == 11                    ? 5
+                                                                  : (int) std::min(selectedTransfer, 4u);
 
         if (ImGui::Combo("Enlargement", &enlarge, enlargeNames, IM_ARRAYSIZE(enlargeNames)))
-            config->DlssNrTransfer = (uint32_t) enlarge;
+            config->DlssNrTransfer = enlarge == 6 ? kDlssNrF5GuidedTransfer : enlarge == 5 ? 11u : (uint32_t) enlarge;
 
         ImGui::EndDisabled();
 
         HelpMarker("Below 100%: Lighting + colour resizes lighting gain and colour changes separately, then applies "
                    "them at full resolution. This can reduce resize halos; fully black pixels remain black. "
                    "DLSS modes require post-upscale DX12 processing.");
+        if (config->DlssNrTransfer.value_or_default() == kDlssNrF5GuidedTransfer)
+        {
+            HelpMarker("F5's edge-guided NVIDIA-style residual transfer. Changes brightness and colour as well as "
+                       "edge reconstruction. Reduced, single-pass native post-SR DX12 only; other routes use Classic. "
+                       "Works before external MFG and does not add a private DLSS pass. Select Classic to compare.");
+            const auto status = ReadStatus(Backend::Dx12);
+            if (!status.reconstructionStatus.empty())
+                ImGui::TextWrapped("%s", status.reconstructionStatus.c_str());
+        }
+        if (config->DlssNrTransfer.value_or_default() == 11)
+        {
+            const char* presets[] = { "A (performance)", "K (temporal stability)" };
+            int preset = config->DlssNrSuperiorScalingPreset.value_or_default() == 11 ? 1 : 0;
+            if (ImGui::Combo("Superior private DLAA", &preset, presets, 2))
+                config->DlssNrSuperiorScalingPreset = preset ? 11u : 1u;
+            HelpMarker(
+                "Stabilizes the encoded NR edit before native guided reconstruction. Adds a private DLSS pass. "
+                "First private port: reduced, single-pass native post-SR DX12 only. Other routes use Matched residual. "
+                "The game's DLAA, lighting and external MFG settings stay independent.");
+            const auto status = ReadStatus(Backend::Dx12);
+            if (!status.reconstructionStatus.empty())
+                ImGui::TextWrapped("%s", status.reconstructionStatus.c_str());
+            if (ImGui::SmallButton("Retry Superior"))
+                RetryAfterFailure();
+        }
     }
     static const char* reversibleNames[] = { "Off (soft knee)", "Neutwo proxy + composed", "Neutwo proxy + replace",
                                              "Hybrid proxy + composed", "Hybrid proxy + replace" };
@@ -289,6 +322,14 @@ void RenderModel(Config* config)
         config->DlssNrPasses = std::clamp(config->DlssNrPasses.value_or_default(), 1u, unlockPasses ? 10u : 2u);
     }
 
+    Checkbox("FP8 Two-pass-in-one (experimental)", config->DlssNrExperimentalFp8TwoPass);
+    HelpMarker("Uses qualified RTX 4090 D3D12 weights. Leave the normal preset set for use when FP8 is off.");
+    const bool fp8Requested = config->DlssNrExperimentalFp8TwoPass.value_or_default();
+    if (fp8Requested != Fp8::SelectedAtStartup())
+        ImGui::TextDisabled("Restart the game to apply the FP8 change.");
+    else if (fp8Requested && config->DlssNrPasses.value_or_default() != 1)
+        ImGui::TextDisabled("FP8 is inactive with multiple model passes.");
+
     static unsigned selectedPass = 0;
     const auto selectedLabel = std::format("Pass {}", selectedPass + 1);
     if (ImGui::BeginCombo("Edit pass", selectedLabel.c_str()))
@@ -357,9 +398,10 @@ void RenderBlend(Config* config)
     if (config->DlssNrFinishedPicture.value_or_default() &&
         (config->DlssNrRunBeforeSr.value_or_default() || config->DlssNrDeferredDlss.value_or_default()))
     {
-        const auto feature = State::Instance().currentFeature;
-        ImGui::BeginDisabled(State::Instance().swapchainApi == API::Vulkan ||
-                             (feature && feature->GetUpscalerType() == Upscaler::DLSSD));
+        const auto& state = State::Instance();
+        const auto feature = State::Instance().ReadCurrentFeatureMenu();
+        const bool rayReconstruction = feature && feature->backend == Upscaler::DLSSD;
+        ImGui::BeginDisabled(state.swapchainApi == API::Vulkan || rayReconstruction);
         Checkbox("Match HDR brightness response (experimental)", config->DlssNrHdrTransfer);
         ImGui::EndDisabled();
         HelpMarker(

@@ -465,6 +465,8 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             // --- DLSS 5 Neural Rendering (OptiScaler/dlssnr) ---
             DlssNrEnabled.set_from_config(readBool("DlssNr", "Enabled"));
+            DlssNrUnlockGameNr.set_from_config(readBool("DlssNr", "UnlockGameNR"));
+            DlssNrPreload.set_from_config(readBool("DlssNr", "Preload"));
             auto nrBeforeSr = readBool("DlssNr", "RunBeforeSR");
             if (!nrBeforeSr.has_value())
                 nrBeforeSr = readBool("DlssNr", "BeforeUpscale");
@@ -488,6 +490,10 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrColourStrength.set_from_config(readFloat("DlssNr", "ColourStrength"));
             DlssNrMaxRatio.set_from_config(readFloat("DlssNr", "MaxRatio"));
             DlssNrTransfer.set_from_config(readUInt("DlssNr", "Transfer"));
+            DlssNrSuperiorScalingPreset.set_from_config(readUInt("DlssNr", "SuperiorScalingPreset"));
+            if (DlssNrSuperiorScalingPreset.has_value() && DlssNrSuperiorScalingPreset.value() != 1 &&
+                DlssNrSuperiorScalingPreset.value() != 11)
+                DlssNrSuperiorScalingPreset.reset();
 
             DlssNrDebugView.set_from_config(readUInt("DlssNr", "DebugView"));
             DlssNrCompare.set_from_config(readUInt("DlssNr", "Compare"));
@@ -497,6 +503,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrCompareTags.set_from_config(readBool("DlssNr", "CompareTags"));
             DlssNrTagScale.set_from_config(readFloat("DlssNr", "TagScale"));
             DlssNrWorkingScale.set_from_config(readFloat("DlssNr", "WorkingScale"));
+            DlssNrDetailReuse.set_from_config(readBool("DlssNr", "DetailReuse"));
+            DlssNrDetailReuseInterval.set_from_config(readUInt("DlssNr", "DetailReuseInterval"));
+            DlssNrDetailReuseSpread.set_from_config(readUInt("DlssNr", "DetailReuseSpread"));
             DlssNrSpatialCompression.set_from_config(readBool("DlssNr", "SpatialCompression"));
             DlssNrSpatialCenterX.set_from_config(readFloat("DlssNr", "SpatialCenterX"));
             DlssNrSpatialCenterY.set_from_config(readFloat("DlssNr", "SpatialCenterY"));
@@ -526,6 +535,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrAutoExposureTrimAnchors.set_from_config(readString("DlssNr", "AutoExposureTrimAnchors"));
 
             DlssNrPreset.set_from_config(readUInt("DlssNr", "Preset"));
+            DlssNrExperimentalFp8TwoPass.set_from_config(readBool("DlssNr", "ExperimentalFp8TwoPass"));
             DlssNrIntensity.set_from_config(readFloat("DlssNr", "Intensity"));
             DlssNrStyle.set_from_config(readUInt("DlssNr", "Style"));
             DlssNrLocalStructure.set_from_config(readFloat("DlssNr", "LocalStructure"));
@@ -1432,6 +1442,8 @@ bool Config::SaveIni(std::filesystem::path destination)
 
         // --- DLSS 5 Neural Rendering (OptiScaler/dlssnr) ---
         ini.SetValue("DlssNr", "Enabled", GetBoolValue(Instance()->DlssNrEnabled.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "UnlockGameNR", GetBoolValue(Instance()->DlssNrUnlockGameNr.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "Preload", GetBoolValue(Instance()->DlssNrPreload.value_for_config()).c_str());
         ini.SetValue("DlssNr", "FinishedPicture",
                      GetBoolValue(Instance()->DlssNrFinishedPicture.value_for_config()).c_str());
         ini.SetValue("DlssNr", "HdrTransfer", GetBoolValue(Instance()->DlssNrHdrTransfer.value_for_config()).c_str());
@@ -1474,6 +1486,10 @@ bool Config::SaveIni(std::filesystem::path destination)
                      GetFloatValue(Instance()->DlssNrColourStrength.value_for_config()).c_str());
         ini.SetValue("DlssNr", "MaxRatio", GetFloatValue(Instance()->DlssNrMaxRatio.value_for_config()).c_str());
         ini.SetValue("DlssNr", "Transfer", GetIntValue(Instance()->DlssNrTransfer.value_for_config()).c_str());
+        // Keep an unused optional feature absent from existing INIs.
+        if (Instance()->DlssNrSuperiorScalingPreset.has_value())
+            ini.SetValue("DlssNr", "SuperiorScalingPreset",
+                         GetIntValue(Instance()->DlssNrSuperiorScalingPreset.value_for_config()).c_str());
 
         for (const char* key :
              { "ScanExposure", "ScanMeter", "ScanTrim", "ScanAnchorValue", "ScanAnchorWhitePoint", "ScanAnchors",
@@ -1489,6 +1505,11 @@ bool Config::SaveIni(std::filesystem::path destination)
         ini.SetValue("DlssNr", "TagScale", GetFloatValue(Instance()->DlssNrTagScale.value_for_config()).c_str());
         ini.SetValue("DlssNr", "WorkingScale",
                      GetFloatValue(Instance()->DlssNrWorkingScale.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "DetailReuse", GetBoolValue(Instance()->DlssNrDetailReuse.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "DetailReuseInterval",
+                     GetIntValue(Instance()->DlssNrDetailReuseInterval.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "DetailReuseSpread",
+                     GetIntValue(Instance()->DlssNrDetailReuseSpread.value_for_config()).c_str());
         ini.SetValue("DlssNr", "SpatialCompression",
                      GetBoolValue(Instance()->DlssNrSpatialCompression.value_for_config()).c_str());
         ini.SetValue("DlssNr", "SpatialCenterX",
@@ -1533,6 +1554,8 @@ bool Config::SaveIni(std::filesystem::path destination)
         ini.SetValue("DlssNr", "WhitePointScale",
                      GetFloatValue(Instance()->DlssNrWhitePointScale.value_for_config()).c_str());
         ini.SetValue("DlssNr", "Preset", GetIntValue(Instance()->DlssNrPreset.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "ExperimentalFp8TwoPass",
+                     GetBoolValue(Instance()->DlssNrExperimentalFp8TwoPass.value_for_config()).c_str());
         ini.SetValue("DlssNr", "Intensity", GetFloatValue(Instance()->DlssNrIntensity.value_for_config()).c_str());
         ini.SetValue("DlssNr", "Style", GetIntValue(Instance()->DlssNrStyle.value_for_config()).c_str());
         ini.SetValue("DlssNr", "LocalStructure",
@@ -2313,4 +2336,43 @@ std::vector<std::string> Config::ListProfiles()
             names.push_back(wstring_to_string(it->path().stem().wstring()));
     std::sort(names.begin(), names.end());
     return names;
+}
+
+bool Config::SaveNrProfile(const std::string& name, bool overwrite, std::string& error)
+{
+    const auto values = DlssNrProfiles::Capture(*this);
+    if (!DlssNrProfiles::Validate(*this, values, error))
+        return false;
+    return DlssNrProfiles::Save(Util::DllPath().parent_path() / DlssNrProfiles::kFolderName, name, values, overwrite,
+                                error);
+}
+
+bool Config::LoadNrProfile(const std::string& name, std::string& error)
+{
+    const auto values =
+        DlssNrProfiles::Load(Util::DllPath().parent_path() / DlssNrProfiles::kFolderName, name, *this, error);
+    if (!values)
+        return false;
+    auto before = DlssNrProfiles::Snapshot(*this);
+    if (!DlssNrProfiles::Apply(*this, *values, error))
+        return false;
+    _nrProfileUndo = std::move(before);
+    return true;
+}
+
+bool Config::RevertNrProfile(std::string& error)
+{
+    if (!_nrProfileUndo)
+    {
+        error = "No NR profile load to revert.";
+        return false;
+    }
+    (*_nrProfileUndo)();
+    _nrProfileUndo.reset();
+    return true;
+}
+
+std::vector<std::string> Config::ListNrProfiles()
+{
+    return DlssNrProfiles::List(Util::DllPath().parent_path() / DlssNrProfiles::kFolderName);
 }

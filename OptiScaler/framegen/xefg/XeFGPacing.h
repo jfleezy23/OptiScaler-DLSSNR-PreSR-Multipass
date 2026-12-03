@@ -62,7 +62,6 @@
 #define XE_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
 
-#include "Config.h"
 #include "Logger.h"
 #include "SysUtils.h"
 
@@ -221,7 +220,15 @@ inline int64_t g_statsDeadline = 0;
 
 constexpr int64_t StatsWindowNs = 5000000000LL; // 5 s
 
-inline int64_t NsFromQpc(int64_t delta) { return g_freq.QuadPart > 0 ? (delta * 1000000000LL) / g_freq.QuadPart : 0; }
+inline int64_t NsFromQpc(int64_t delta)
+{
+    if (g_freq.QuadPart <= 0 || delta <= 0)
+        return 0;
+
+    const int64_t sec = delta / g_freq.QuadPart;
+    const int64_t rem = delta % g_freq.QuadPart;
+    return sec * 1000000000LL + (rem * 1000000000LL) / g_freq.QuadPart;
+}
 
 inline int64_t QpcFromNs(int64_t ns) { return g_freq.QuadPart > 0 ? (ns * g_freq.QuadPart) / 1000000000LL : 0; }
 
@@ -315,12 +322,20 @@ inline void NoteFrame(uint64_t index, uint64_t count, int64_t nowQpc)
         return;
 
     if (g_lastBurstQpc != 0)
-        PushPeriod(NsFromQpc(nowQpc - g_lastBurstQpc));
-
-    if (g_periodNs > 0)
     {
-        const int64_t blockNs = NsFromQpc(g_burstBlockQpc);
-        g_renderTimeNs = g_periodNs > blockNs ? g_periodNs - blockNs : 0;
+        const int64_t totalDeltaNs = NsFromQpc(nowQpc - g_lastBurstQpc);
+        if (totalDeltaNs >= 1000000LL && totalDeltaNs <= 500000000LL)
+        {
+            // Remove this cycle's presentation waits before filtering; a median of total
+            // periods cannot be paired with the most recent cycle's wait duration.
+            const int64_t blockNs = NsFromQpc(g_burstBlockQpc);
+            const int64_t pureNs = totalDeltaNs - blockNs;
+            if (pureNs > 0)
+            {
+                PushPeriod(pureNs);
+                g_renderTimeNs = g_periodNs;
+            }
+        }
     }
 
     g_burstBlockQpc = 0;
@@ -357,13 +372,13 @@ inline void PaceFrame(uint64_t index, uint64_t count)
 {
     const int64_t multiplier = static_cast<int64_t>(count) + 1;
 
-    if (multiplier <= 2)
-        return;
-
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
 
     NoteFrame(index, count, now.QuadPart);
+
+    if (multiplier <= 2)
+        return;
 
     if (index <= 1)
     {
@@ -398,7 +413,38 @@ inline void PaceFrame(uint64_t index, uint64_t count)
     LARGE_INTEGER end;
     QueryPerformanceCounter(&end);
 
+    const int64_t waitQpc = end.QuadPart - now.QuadPart;
+    if (waitQpc > 0)
+        g_burstBlockQpc += waitQpc;
+
     RecordGap(end.QuadPart);
+}
+
+inline bool SchedForwarder(void* ctx, void* burst, uint8_t gate, void* timing, uint32_t index)
+{
+    if (g_schedNative == nullptr)
+        return false;
+
+    LARGE_INTEGER before;
+    QueryPerformanceCounter(&before);
+
+    const bool scheduled = g_schedNative(ctx, burst, gate, timing, index);
+
+    LARGE_INTEGER after;
+    QueryPerformanceCounter(&after);
+
+    const int64_t waitQpc = after.QuadPart - before.QuadPart;
+    g_schedCalls++;
+    if (waitQpc > 0)
+    {
+        g_schedWaitQpc += waitQpc;
+        g_burstBlockQpc += waitQpc;
+    }
+
+    if (!scheduled)
+        g_schedRefused++;
+
+    return scheduled;
 }
 
 inline void ScheduleFrame(void* ctx, uint8_t* burst, uint64_t index)
@@ -419,18 +465,10 @@ inline void ScheduleFrame(void* ctx, uint8_t* burst, uint64_t index)
 
     NoteFrame(index, count, before.QuadPart);
 
-    const bool scheduled = g_schedNative(ctx, burst, gate, timing, static_cast<uint32_t>(index));
+    const bool scheduled = SchedForwarder(ctx, burst, gate, timing, static_cast<uint32_t>(index));
 
     LARGE_INTEGER after;
     QueryPerformanceCounter(&after);
-
-    g_schedCalls++;
-
-    if (!scheduled)
-        g_schedRefused++;
-
-    g_schedWaitQpc += after.QuadPart - before.QuadPart;
-    g_burstBlockQpc += after.QuadPart - before.QuadPart;
 
     if (g_schedLogged < SchedLogLimit && index != g_schedLastIndex)
     {
@@ -519,16 +557,11 @@ inline int64_t Detour(void* ctx, uint32_t a2, uint32_t a3, uint64_t a4, void* ar
     return g_native(ctx, a2, a3, a4, arg5, arg6, arg7);
 }
 
-inline bool SchedForwarder(void* ctx, void* burst, uint8_t gate, void* timing, uint32_t index)
-{
-    return g_schedNative != nullptr && g_schedNative(ctx, burst, gate, timing, index);
-}
-
 inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32_t index, uint32_t countPlus1)
 {
     void* const result = g_tsNative(a1, out, lookup, timing, index, countPlus1);
 
-    if (out == nullptr || timing == nullptr || index == 0 || index > 5 || countPlus1 < 2)
+    if (out == nullptr || timing == nullptr || index == 0 || index > 5 || countPlus1 < 3)
         return result;
 
     const int64_t median = *reinterpret_cast<const int64_t*>(reinterpret_cast<const uint8_t*>(timing) + 8);
@@ -649,13 +682,6 @@ inline bool Install(uint8_t* base)
     if (base == nullptr)
         return false;
 
-    auto config = Config::Instance();
-    if (config && !config->XeMfgExtraPacing.value_or(true))
-    {
-        LOG_INFO("XeFG pacing: disabled by config (XeMFG\\ExtraPacing)");
-        return false;
-    }
-
     QueryPerformanceFrequency(&g_freq);
 
     if (g_freq.QuadPart <= 0)
@@ -759,6 +785,22 @@ inline void Uninstall()
         g_tsHooked = false;
     }
 
+    g_ring = nullptr;
+    g_lastBurstQpc = 0;
+    g_periodNs = 0;
+    g_intervalQpc = 0;
+    g_targetQpc = 0;
+    g_sampleCount = 0;
+    g_samplePos = 0;
+    g_burstBlockQpc = 0;
+    g_renderTimeNs = 0;
+    g_fedFrameTimeMs = 0.0;
+    g_lastPacedQpc = 0;
+    g_lastMultiplier = 0;
+    g_nextDeadlineNs = 0;
+    g_burstStepNs = 0;
+    g_lastTsIndex = 0;
+    g_lastTsCountPlus1 = 0;
     g_enabled = false;
     g_native = nullptr;
     g_schedNative = nullptr;

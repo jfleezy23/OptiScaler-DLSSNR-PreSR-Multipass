@@ -324,7 +324,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_Shutdown()
 {
     shutdown = true;
 
-    State::Instance().currentFeature = nullptr;
+    State::Instance().SetCurrentFeature(nullptr);
     // DX11-on-DX12 features own their NR shaders through the shared DX12 feature.
     Dx11Contexts.clear();
     D3D11Device = nullptr;
@@ -351,13 +351,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_Shutdown()
 NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_Shutdown1(ID3D11Device* InDevice)
 {
     shutdown = true;
-    State::Instance().currentFeature = nullptr;
+    State::Instance().SetCurrentFeature(nullptr);
     Dx11Contexts.clear();
 
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsDx11Inited() &&
         NVNGXProxy::D3D11_Shutdown1() != nullptr)
     {
-        auto result = NVNGXProxy::D3D11_Shutdown1()(InDevice);
+        unsigned int remaining = 0;
+        auto result = NVNGXProxy::D3D11_Shutdown1()(InDevice, &remaining);
         NVNGXProxy::SetDx11Inited(false);
     }
 
@@ -592,7 +593,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext
 
     if (deviceContext->ModuleLoaded() && deviceContext->Init(D3D11Device, InDevCtx, InParameters))
     {
-        State::Instance().currentFeature = deviceContext;
+        State::Instance().SetCurrentFeature(deviceContext);
         return NVSDK_NGX_Result_Success;
     }
 
@@ -638,8 +639,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_ReleaseFeature(NVSDK_NGX_Handle* 
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 
-        if (deviceContext == State::Instance().currentFeature)
-            State::Instance().currentFeature = nullptr;
+        State::Instance().ClearCurrentFeature(deviceContext);
 
         Dx11Contexts[handleId].feature.reset();
         auto it = std::find_if(Dx11Contexts.begin(), Dx11Contexts.end(),
@@ -737,6 +737,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature(ID3D11DeviceConte
         LOG_INFO("callback exist");
 
     IFeature_Dx11* deviceContext = nullptr;
+    uint64_t menuEpoch = 0;
     auto activeContext = &Dx11Contexts[handleId];
 
     if (state.changeBackend[handleId])
@@ -759,7 +760,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature(ID3D11DeviceConte
     else
     {
         deviceContext = activeContext->feature.get();
-        state.currentFeature = deviceContext;
+        menuEpoch = state.SetCurrentFeature(deviceContext);
     }
 
     const auto targetApiName =
@@ -777,6 +778,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature(ID3D11DeviceConte
     }
 
     auto upscaleResult = deviceContext->Evaluate(InDevCtx, InParameters);
+    state.RefreshCurrentFeatureMenu(deviceContext, menuEpoch);
 
     if (State::Instance().activeFgInput == FGInput::Upscaler)
     {

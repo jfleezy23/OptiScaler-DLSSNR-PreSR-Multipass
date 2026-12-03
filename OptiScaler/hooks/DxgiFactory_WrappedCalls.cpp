@@ -207,7 +207,7 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChain(IDXGIFactory* realFactory, Wrap
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
+        WrappedIDXGISwapChain4::PublishFactoryPresentQueue((ID3D12CommandQueue*) real);
 
         if (State::Instance().currentD3D12Device != nullptr)
         {
@@ -300,7 +300,7 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChain(IDXGIFactory* realFactory, Wrap
                         State::Instance().currentRealSwapchain = realDx11SwapChain;
                         State::Instance().currentD3D11Device = device;
                         State::Instance().currentD3D12Device = WithDx12::GetD3D12Device();
-                        State::Instance().currentCommandQueue = WithDx12::GetD3D12CommandQueue();
+                        WrappedIDXGISwapChain4::PublishFactoryPresentQueue(WithDx12::GetD3D12CommandQueue());
                         State::Instance().swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
 
                         if (!fgSwapChainIsRealFG)
@@ -565,12 +565,16 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
 #endif
 
     // Check for SL proxy, get real queue
+    const bool deferQueuePublication = State::Instance().externalFrameGeneration;
+    ComPtr<ID3D12CommandQueue> externalQueueCapture;
     ID3D12CommandQueue* cq = nullptr;
     IUnknown* real = nullptr;
     HRESULT FGSCResult = E_NOTIMPL;
 
     if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
     {
+        if (deferQueuePublication)
+            externalQueueCapture.Attach(cq);
         if (State::Instance().currentD3D12Device == nullptr)
         {
             ID3D12Device* device = nullptr;
@@ -593,12 +597,16 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
-
-        if (State::Instance().currentD3D12Device != nullptr)
+        // Internal FG can need the legacy publication during its own swapchain creation.
+        if (!deferQueuePublication)
         {
-            WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
-                                      D3D12_COMMAND_LIST_TYPE_DIRECT);
+            WrappedIDXGISwapChain4::PublishFactoryPresentQueue(static_cast<ID3D12CommandQueue*>(real));
+
+            if (State::Instance().currentD3D12Device != nullptr)
+            {
+                WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
+                                          D3D12_COMMAND_LIST_TYPE_DIRECT);
+            }
         }
 
         // Create FG SwapChain
@@ -692,7 +700,7 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
                         State::Instance().currentRealSwapchain = realDx11SwapChain1;
                         State::Instance().currentD3D11Device = device;
                         State::Instance().currentD3D12Device = WithDx12::GetD3D12Device();
-                        State::Instance().currentCommandQueue = WithDx12::GetD3D12CommandQueue();
+                        WrappedIDXGISwapChain4::PublishFactoryPresentQueue(WithDx12::GetD3D12CommandQueue());
                         State::Instance().swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
 
                         if (!fgSwapChainIsRealFG)
@@ -776,8 +784,8 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
 
             State::Instance().currentRealSwapchain = realSC;
 
-            IUnknown* readDevice = nullptr;
-            if (!Util::CheckForRealObject(__FUNCTION__, pDevice, (IUnknown**) &readDevice))
+            IUnknown* readDevice = externalQueueCapture.Get() != nullptr ? real : nullptr;
+            if (readDevice == nullptr && !Util::CheckForRealObject(__FUNCTION__, pDevice, &readDevice))
                 readDevice = pDevice;
 
             if (Util::GetProcessWindow() == hWnd)
@@ -793,7 +801,8 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
             WrappedIDXGISwapChain4* wrapped;
             if ((*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&wrapped)) != S_OK)
             {
-                *ppSwapChain = new WrappedIDXGISwapChain4(realSC, readDevice, hWnd, localDesc.Flags, false);
+                auto* adopted = new WrappedIDXGISwapChain4(realSC, readDevice, hWnd, localDesc.Flags, false);
+                *ppSwapChain = adopted;
 
                 LOG_DEBUG("Created new WrappedIDXGISwapChain4: {0:X}, pDevice: {1:X}", (uintptr_t) *ppSwapChain,
                           (uintptr_t) pDevice);
@@ -802,6 +811,10 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
                     State::Instance().currentSwapchain = *ppSwapChain;
 
                 State::Instance().currentWrappedSwapchain = *ppSwapChain;
+
+                // Use the same queue identity the successful wrapper holds alive.
+                if (externalQueueCapture.Get() != nullptr)
+                    WrappedIDXGISwapChain4::PublishFactoryPresentQueue(static_cast<ID3D12CommandQueue*>(real), adopted);
             }
             else
             {
@@ -879,7 +892,7 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForCoreWindow(IDXGIFactory2* rea
     if (!Util::CheckForRealObject(__FUNCTION__, pDevice, (IUnknown**) &realQ))
         realQ = (ID3D12CommandQueue*) pDevice;
 
-    State::Instance().currentCommandQueue = realQ;
+    WrappedIDXGISwapChain4::PublishFactoryPresentQueue(realQ);
 
     State::Instance().skipDxgiLoadChecks = true;
     auto result =

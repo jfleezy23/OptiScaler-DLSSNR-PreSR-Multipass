@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "SysUtils.h"
 #include <OwnedMutex.h>
 #include <dxgi1_6.h>
@@ -131,6 +131,8 @@ class IFGFeature
 
     bool IsActive();
     bool IsPaused();
+    // IsActive also keeps the pipeline alive while waiting for the next frame's data.
+    bool IsGenerating();
     bool IsDispatched();
     bool IsLowResMV();
     bool IsAsync();

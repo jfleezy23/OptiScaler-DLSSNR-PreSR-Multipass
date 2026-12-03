@@ -58,6 +58,18 @@ inline std::optional<ColorExtent> PreSrColorExtent(const D3D12_RESOURCE_DESC& al
     return ColorExtent { renderWidth, renderHeight };
 }
 
+// Output scaling changes the live color extent, while the engine output extent still
+// selects the high-resolution motion-vector sampling region.
+inline std::optional<ColorExtent> PostSrColorExtent(const D3D12_RESOURCE_DESC& allocation, unsigned int outputWidth,
+                                                    unsigned int outputHeight, ColorExtent scaledColor = {})
+{
+    // A color override does not repair an incomplete engine motion-sampling domain.
+    if ((outputWidth == 0) != (outputHeight == 0))
+        return std::nullopt;
+    return scaledColor.width || scaledColor.height ? PreSrColorExtent(allocation, scaledColor.width, scaledColor.height)
+                                                   : PreSrColorExtent(allocation, outputWidth, outputHeight);
+}
+
 inline bool PreSrColorCanUseScratch(const D3D12_RESOURCE_DESC& allocation, unsigned int renderWidth,
                                     unsigned int renderHeight)
 {

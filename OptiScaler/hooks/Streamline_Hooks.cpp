@@ -318,13 +318,19 @@ static sl::Result dummy_slDLSSGGetState(const sl::ViewportHandle& viewport, sl::
     state.numFramesActuallyPresented = 1; // TODO: can do better
     if (state.structVersion >= 2)
     {
-        state.numFramesToGenerateMax = 1;
+        const unsigned int maximum =
+            State::Instance().activeFgOutput == FGOutput::XeFG && XeMfgLoader::EnabledForSession()
+                ? XeMfgLoader::EffectiveMax(1)
+                : 1;
+        state.numFramesToGenerateMax = maximum;
         state.bIsVsyncSupportAvailable = sl::Boolean::eTrue;
     }
     if (state.structVersion >= 4)
     {
-        const bool dynamicMfg = Config::Instance()->FGDLSSGOverrideForceDMFG.value_or_default() ||
-                                Config::Instance()->FGDLSSGForceDMFG.value_or_default();
+        const bool dynamicMfg =
+            Config::Instance()->FGDLSSGOverrideForceDMFG.value_or_default() ||
+            Config::Instance()->FGDLSSGForceDMFG.value_or_default() ||
+            (State::Instance().activeFgOutput == FGOutput::XeFG && XeMfgLoader::EnabledForSession());
         if (dynamicMfg)
             state.bIsDynamicMFGSupported = sl::Boolean::eTrue;
     }
@@ -907,7 +913,7 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
     static std::string config;
 
     const bool ampereMfgActive = Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default();
-    const bool xeMfgActive = Config::Instance()->XeMfgUnlock.value_or_default();
+    const bool xeMfgActive = XeMfgLoader::EnabledForSession();
     bool shouldSpoofArch = Config::Instance()->StreamlineSpoofing.value_or_default() &&
                            (State::Instance().activeFgInput == FGInput::NvngxFG ||
                             State::Instance().activeFgInput == FGInput::DLSSG || ampereMfgActive || xeMfgActive);
@@ -1135,6 +1141,8 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
     // caller's storage and extensions instead of forwarding a sliced temporary.
     if (options.structVersion < 1 || options.structVersion > 5)
     {
+        if (o_slDLSSGSetOptions == nullptr)
+            return sl::Result::eErrorInvalidParameter;
 #if defined(OPTISCALER_RTX40_MFG)
         if (MfgUnlock::LastFailure() != MfgUnlock::Failure::None)
             return sl::Result::eErrorInvalidParameter;
@@ -1211,10 +1219,6 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
         if (result == sl::Result::eOk)
         {
             const auto previousMode = state.dlssgLastSetMode;
-            state.dlssgLastSetMode = newOptions.mode;
-            ReflexHooks::setDlssgFrameCount(newOptions.mode == sl::DLSSGMode::eOff ? 0
-                                                                                   : newOptions.numFramesToGenerate);
-
             if (state.activeFgOutput == FGOutput::XeFG)
             {
                 static bool initialSyncDone = false;
@@ -1225,9 +1229,13 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
 
                 if (!initialSyncDone || modeChanged || countChanged)
                 {
+                    if (state.currentFG != nullptr && !state.currentFG->SetInterpolatedFrameCount(targetCount))
+                    {
+                        LOG_WARN("XeFG options rejected: mode {}, generated {}", magic_enum::enum_name(newOptions.mode),
+                                 targetCount);
+                        return sl::Result::eErrorInvalidState;
+                    }
                     initialSyncDone = true;
-                    if (state.currentFG != nullptr)
-                        state.currentFG->SetInterpolatedFrameCount(targetCount);
 
                     state.dlssgDetectedInterpolationCount = static_cast<int>(targetCount);
 
@@ -1243,6 +1251,9 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
                     }
                 }
             }
+            state.dlssgLastSetMode = newOptions.mode;
+            ReflexHooks::setDlssgFrameCount(newOptions.mode == sl::DLSSGMode::eOff ? 0
+                                                                                   : newOptions.numFramesToGenerate);
             // The runtime can accept native/safety options while individual UI
             // overrides remain unapplied. Acknowledge only a fully applied request.
             const bool requestedActive =
@@ -1284,8 +1295,9 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
                                         newOptions.mode == sl::DLSSGMode::eAuto ||
                                         newOptions.mode == sl::DLSSGMode::eDynamic;
 
-    const bool canEnableDynamic =
-        state.dlssgGameDMFGSupported || (state.streamlineVersion >= feature_version { 2, 11, 0 });
+    // An API version can represent Dynamic options without the active backend
+    // supporting them. Require an actual positive capability query.
+    const bool canEnableDynamic = state.dlssgGameDMFGSupported;
     bool enableDynamicMode = requested.values.forceDynamic && canEnableDynamic && dlssgPotentiallyActive;
 
     if (enableDynamicMode)
@@ -1377,22 +1389,26 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
             state.numFramesActuallyPresented = fg->GetInterpolatedFrameCount() + 1;
         }
 
+        const unsigned int maximum =
+            State::Instance().activeFgOutput == FGOutput::XeFG && XeMfgLoader::EnabledForSession()
+                ? XeMfgLoader::EffectiveMax(1)
+                : 1;
         if (originalStructVersion >= 2)
         {
             state.bIsVsyncSupportAvailable = sl::Boolean::eTrue;
-            if (State::Instance().activeFgOutput == FGOutput::XeFG && XeMfgLoader::EnabledForSession())
-                state.numFramesToGenerateMax = XeMfgLoader::EffectiveMax(1);
-            else
-                state.numFramesToGenerateMax = 1;
+            state.numFramesToGenerateMax = maximum;
         }
 
+        const bool dynamicSupported =
+            (fg != nullptr && fg->GetDMFGSupport()) ||
+            (State::Instance().activeFgOutput == FGOutput::XeFG && XeMfgLoader::EnabledForSession());
         if (originalStructVersion >= 4)
         {
-            state.bIsDynamicMFGSupported = sl::Boolean::eTrue;
+            state.bIsDynamicMFGSupported = dynamicSupported ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         }
 
-        State::Instance().dlssgGameDMFGSupported = true;
-        State::Instance().dlssgMfgMax = state.numFramesToGenerateMax;
+        State::Instance().dlssgGameDMFGSupported = dynamicSupported;
+        State::Instance().dlssgMfgMax = maximum <= static_cast<unsigned int>(INT_MAX) ? static_cast<int>(maximum) : 0;
 
         return sl::Result::eOk;
     }
@@ -1596,6 +1612,11 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
 {
     if (auto* hook = DlssNr::StreamlinePicture::Wrap(functionName, o_dlssg_slGetPluginFunction))
         return hook;
+    // A plain external provider owns capabilities, options and pacing. Only the
+    // app-facing NR picture boundary above is ours; forward every other export.
+    if (State::Instance().externalFrameGeneration && !Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default() &&
+        !XeMfgLoader::EnabledForSession())
+        return o_dlssg_slGetPluginFunction(functionName);
     // LOG_DEBUG("{}", functionName);
 
     if (strcmp(functionName, "slOnPluginLoad") == 0)
@@ -1658,7 +1679,8 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
 
 void* StreamlineHooks::hklocal_dlssg_slGetPluginFunction(const char* functionName)
 {
-    if (auto* hook = DlssNr::StreamlinePicture::Wrap(functionName, o_local_dlssg_slGetPluginFunction, true))
+    if (auto* hook = DlssNr::StreamlinePicture::Wrap(functionName, o_local_dlssg_slGetPluginFunction,
+                                                     DlssNr::StreamlinePicture::PictureRuntime::Local))
         return hook;
     // LOG_DEBUG("{}", functionName);
 
@@ -1724,15 +1746,27 @@ void* StreamlineHooks::hkreflex_slGetPluginFunction(const char* functionName)
         (State::Instance().gameQuirks & GameQuirk::FixSlSimulationMarkers ||
          State::Instance().activeFgInput == FGInput::DLSSG))
     {
-        o_slPCLSetMarker = (decltype(&slPCLSetMarker)) o_reflex_slGetPluginFunction(functionName);
-        return &hkslPCLSetMarker;
+        return HookPCLSetMarker(o_reflex_slGetPluginFunction(functionName));
     }
 
     return o_reflex_slGetPluginFunction(functionName);
 }
 
+void* StreamlineHooks::HookPCLSetMarker(void* original)
+{
+    // Reflex and PCL can both resolve this export. A missing export must not erase an
+    // already resolved provider, or advertise a callable hook without an implementation.
+    if (original == nullptr)
+        return nullptr;
+    o_slPCLSetMarker = (decltype(&slPCLSetMarker)) original;
+    return &hkslPCLSetMarker;
+}
+
 sl::Result StreamlineHooks::hkslPCLSetMarker(sl::PCLMarker marker, const sl::FrameToken& frame)
 {
+    if (o_slPCLSetMarker == nullptr)
+        return sl::Result::eErrorFeatureMissing;
+
     // if (State::Instance().activeFgOutput == FGOutput::DLSSG && StreamlineProxy::IsD3D12Inited() &&
     //     Config::Instance()->FGDLSSGUseGamesReflexMarkers.value_or_default())
     //{
@@ -1824,8 +1858,7 @@ void* StreamlineHooks::hkpcl_slGetPluginFunction(const char* functionName)
         (State::Instance().gameQuirks & GameQuirk::FixSlSimulationMarkers ||
          State::Instance().activeFgInput == FGInput::DLSSG))
     {
-        o_slPCLSetMarker = (decltype(&slPCLSetMarker)) o_pcl_slGetPluginFunction(functionName);
-        return &hkslPCLSetMarker;
+        return HookPCLSetMarker(o_pcl_slGetPluginFunction(functionName));
     }
 
     if (strcmp(functionName, "slOnPluginLoad") == 0)
@@ -2138,7 +2171,7 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 }
 
                 const bool ampereMfgActive = Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default();
-                const bool xeMfgActive = Config::Instance()->XeMfgUnlock.value_or_default();
+                const bool xeMfgActive = XeMfgLoader::EnabledForSession();
                 if (State::Instance().activeFgInput == FGInput::DLSSG || ampereMfgActive || xeMfgActive)
                 {
                     if (o_slIsFeatureSupported != nullptr)
@@ -2318,10 +2351,18 @@ void StreamlineHooks::unhookDlssg()
 
 void StreamlineHooks::hookDlssg(HMODULE slDlssg)
 {
-    const bool ampereMfgActive = Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default();
-    const bool xeMfgActive = Config::Instance()->XeMfgUnlock.value_or_default();
-    if (State::Instance().externalFrameGeneration && !ampereMfgActive && !xeMfgActive)
+    if (State::Instance().isShuttingDown)
         return;
+    // External MFG can inspect OTA before choosing root (or vice versa). Keep
+    // independent immutable picture bindings; do not alter its control exports.
+    if (State::Instance().externalFrameGeneration && !Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default() &&
+        !XeMfgLoader::EnabledForSession())
+    {
+        auto function = reinterpret_cast<PFN_slGetPluginFunction>(
+            KernelBaseProxy::GetProcAddress_()(slDlssg, "slGetPluginFunction"));
+        DlssNr::StreamlinePicture::HookNativeExport(slDlssg, function);
+        return;
+    }
     LOG_FUNC();
 
     if (!slDlssg)
@@ -2374,7 +2415,7 @@ void StreamlineHooks::unhookLocalDlssg()
 void StreamlineHooks::hookLocalDlssg(HMODULE slDlssg)
 {
     const bool ampereMfgActive = Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default();
-    const bool xeMfgActive = Config::Instance()->XeMfgUnlock.value_or_default();
+    const bool xeMfgActive = XeMfgLoader::EnabledForSession();
     if (State::Instance().externalFrameGeneration && !ampereMfgActive && !xeMfgActive)
         return;
     LOG_FUNC();
@@ -2547,7 +2588,7 @@ void StreamlineHooks::unhookCommon()
 void StreamlineHooks::hookCommon(HMODULE slCommon)
 {
     const bool ampereMfgActive = Config::Instance()->FGDLSSGAmpereMfgUnlock.value_or_default();
-    const bool xeMfgActive = Config::Instance()->XeMfgUnlock.value_or_default();
+    const bool xeMfgActive = XeMfgLoader::EnabledForSession();
     if (State::Instance().externalFrameGeneration && !ampereMfgActive && !xeMfgActive)
         return;
     LOG_FUNC();

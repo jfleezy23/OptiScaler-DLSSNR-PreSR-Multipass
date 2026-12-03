@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "DlssNr_Readback.h"
 #include "DlssNr_GpuLifetime.h"
+#include "DlssNr_PipelineCapture.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,7 @@ class FrameCapture
     struct Pair
     {
         DlssNr::ReadbackImage before, after;
+        std::unique_ptr<DlssNr::PipelineCaptureFrame> model;
     };
     struct Data
     {
@@ -91,7 +93,10 @@ class FrameCapture
     void FinishSubmitted() { lifetime_.FinishSubmitted(); }
 
     void record(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* before,
-                D3D12_RESOURCE_STATES beforeState, ID3D12Resource* after, D3D12_RESOURCE_STATES afterState)
+                D3D12_RESOURCE_STATES beforeState, ID3D12Resource* after, D3D12_RESOURCE_STATES afterState,
+                ID3D12Resource* modelInput = nullptr, ID3D12Resource* modelOutput = nullptr,
+                ID3D12Resource* originalHdr = nullptr, ID3D12Resource* exposure = nullptr,
+                const std::string& metadata = {})
     {
         if (!isActive() || (data_ && data_->recorded == wanted_))
             return;
@@ -114,6 +119,31 @@ class FrameCapture
             return;
         }
         lifetime_.Record(cmd);
+        // Optional ordinary single-pass diagnostics. All four borrowed textures
+        // arrive/return readable; retain every recorded readback with this Pair.
+        // Register lifetime before Copy, including partial allocation failures.
+        if (modelInput && modelOutput && originalHdr)
+        {
+            pair.model = std::make_unique<DlssNr::PipelineCaptureFrame>();
+            if (!pair.model->Init(device))
+            {
+                release();
+                return;
+            }
+            pair.model->metadata << metadata;
+            constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            pair.model->Copy(cmd, device, "model_input", modelInput, read);
+            pair.model->Copy(cmd, device, "model_output", modelOutput, read);
+            pair.model->Copy(cmd, device, "original_hdr", originalHdr, read);
+            if (exposure)
+                pair.model->Copy(cmd, device, "exposure", exposure, read);
+            if (pair.model->images.size() != (exposure ? 4u : 3u))
+            {
+                release();
+                return;
+            }
+            pair.model->End(cmd);
+        }
         pair.before.Copy(cmd, before, beforeState);
         pair.after.Copy(cmd, after, afterState);
         cmd->EndQuery(data_->query.Get(), D3D12_QUERY_TYPE_TIMESTAMP, data_->recorded);
@@ -143,6 +173,11 @@ class FrameCapture
             success = data_->pairs[i].before.Write(directory / name);
             std::snprintf(name, sizeof(name), "after_%02u.raw", i);
             success &= data_->pairs[i].after.Write(directory / name);
+            if (auto& model = data_->pairs[i].model)
+            {
+                model->directory = directory / ("model_" + std::to_string(i));
+                success &= model->Write();
+            }
         }
         if (success)
         {
@@ -156,9 +191,9 @@ class FrameCapture
             };
             describe("before", data_->pairs.front().before);
             describe("after", data_->pairs.front().after);
-            manifest << "\nbefore_NN.raw is the frame as the upscaler produced it.\n"
-                        "after_NN.raw is the same frame once the model's edit was applied.\n"
-                        "Consecutive frames, same run, so the pair is a control.\n";
+            manifest << "\nbefore_NN.raw is the full-resolution encoded proxy, not original HDR.\n"
+                        "after_NN.raw is the composed target, not the raw model answer or MFG output.\n"
+                        "Optional model_N directories contain matched raw model stages and metadata.\n";
             manifest.close();
             success = !manifest.fail();
         }

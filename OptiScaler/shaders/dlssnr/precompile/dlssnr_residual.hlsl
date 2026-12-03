@@ -104,13 +104,14 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         uint2 guidePos = min(uint2(uv * guideSize), guideSize - 1) +
                          uint2(gResidualMotionBaseX, gResidualMotionBaseY);
         float2 motion = gMotion.Load(int3(guidePos, 0)).xy * float2(gMvScaleX, gMvScaleY);
-        float2 prevUV = uv + motion;
+        float2 prevUV = uv + motion + float2(gTransferStrength, gColourStrength);
 
         bool valid = gResidualHistoryValid != 0 && all(isfinite(motion)) && all(abs(motion) < 2.0) &&
                      all(prevUV >= 0.0) && all(prevUV <= 1.0);
 
         float3 history = valid ? gOriginal.SampleLevel(gLinear, prevUV, 0).rgb : float3(0.0, 0.0, 0.0);
         history = SanitizeFinite3(history, float3(0.0, 0.0, 0.0));
+        history = SanitizeFinite3(history * gResidualScale, float3(0.0, 0.0, 0.0));
 
         // Invalid reprojection: history is 0, so the pixel fades in from no edit at the normal blend
         // rate over the next frames. A cold start/cut also fades in, without sampling uninitialized history.

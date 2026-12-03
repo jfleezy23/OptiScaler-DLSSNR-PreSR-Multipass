@@ -281,6 +281,12 @@
     <ClInclude Include="menu\menu_common.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="menu\MenuLayout.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="menu\ScopedCollapsingHeader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="menu\menu_viewport.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -315,6 +321,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="inputs\FfxApi_Vk.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="inputs\NgxDx12Session.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="inputs\NVNGX_DLSS.h">
@@ -1647,8 +1656,16 @@
     <ClInclude Include="dlssnr\DlssNr_MenuSections.h"><Filter>Header Files</Filter></ClInclude>
     <ClCompile Include="dlssnr\DlssNr_Pipeline_Dx12.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClInclude Include="dlssnr\DlssNr_Pipeline_Dx12.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_RenderDimensions.h"><Filter>Header Files</Filter></ClInclude>
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="dlssnr\DlssNr_Fp8Trial.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="..\standalone\NrCapture\nvfp4\NrFp8.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClInclude Include="dlssnr\DlssNr_Upscaler.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_SuperiorPolicy.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_Profiles.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="misc\LoaderModuleRegistry.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_superior_Shader.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_superior_low_Shader.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_PrivateCreation.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNr_VkExtensions.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="dlssnr\DlssNrFeature_Dx12.h"><Filter>Header Files</Filter></ClInclude>
@@ -1662,6 +1679,7 @@
     <ClCompile Include="shaders\dlssnr\DlssNr_Dx12.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClInclude Include="shaders\dlssnr\DlssNr_GpuTime.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_Guides.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_GuideCopy.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_ResidualPair.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_SeamClock.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="shaders\dlssnr\DlssNr_Spatial.h"><Filter>Header Files</Filter></ClInclude>
@@ -1708,5 +1726,24 @@
     <ClInclude Include="dlssnr\DlssNr_RuntimeImports.h"><Filter>Header Files</Filter></ClInclude>
     <ClCompile Include="dlssnr\DlssNr_NgxDiagnostics.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClInclude Include="dlssnr\DlssNr_NgxDiagnostics.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="shaders\dlssnr\DlssNr_Dx12_DetailReuse.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="dlssnr\DlssNrDetailReusePolicy.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClInclude Include="dlssnr\DlssNrDetailReuse.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNrDetailReusePolicy.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\DlssNr_DetailReuseConstants.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_detail_reuse_Shader.h"><Filter>Header Files</Filter></ClInclude>
+    <None Include="shaders\dlssnr\precompile\dlssnr_detail_reuse.hlsl" />
+    <None Include="shaders\dlssnr\precompile\dlssnr_detail_reuse_Shader.cso" />
+    <None Include="shaders\dlssnr\precompile\dlssnr_replace_curve.hlsli" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="dlssnr\DlssNr_GameNrRuntime.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClInclude Include="dlssnr\DlssNr_GameNrRuntime.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_GameNr.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_OwnNr.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="dlssnr\DlssNr_DriverGate.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="hooks\FgGpuTimeSource.h"><Filter>Header Files</Filter></ClInclude>
   </ItemGroup>
 </Project>

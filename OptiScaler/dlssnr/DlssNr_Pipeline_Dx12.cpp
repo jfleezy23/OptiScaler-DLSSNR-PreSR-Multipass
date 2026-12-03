@@ -1,10 +1,14 @@
 ﻿#include "pch.h"
+#include <dlssnr/DlssNr_OwnNr.h>
 
 #include "DlssNr_Pipeline_Dx12.h"
+#include "DlssNr_LightingPolicy.h"
 #include <Config.h>
 #include <State.h>
 #include <shaders/dlssnr/DlssNr_Dx12.h>
 #include <shaders/dlssnr/DlssNr_ActiveColor.h>
+#include <shaders/dlssnr/DlssNr_GuideCopy.h>
+#include <array>
 
 namespace
 {
@@ -48,14 +52,13 @@ void NrBarrier(ID3D12GraphicsCommandList* commandList, ID3D12Resource* resource,
 
 } // namespace
 
-bool DlssNr::CanRunBeforeUpscale_Dx12(NVSDK_NGX_Parameter* parameters)
+bool DlssNr::CanRunBeforeUpscale_Dx12(NVSDK_NGX_Parameter* parameters, ColorExtent featureExtent)
 {
     auto* color = NrResource(parameters, NVSDK_NGX_Parameter_Color, "DLSSD.Color");
     if (color == nullptr || !HasSupportedNrSubrects(parameters, true))
         return false;
     unsigned int width = 0, height = 0;
-    parameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width);
-    parameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height);
+    ResolveNrRenderDimensions(parameters, width, height, featureExtent);
     const auto desc = color->GetDesc();
     // The NR scratch has one mip and CopyActiveColor copies subresource 0. A multi-mip input can
     // run before SR only when scratch normalization also preserves the source colour format.
@@ -83,7 +86,8 @@ DlssNr::InputStates_Dx12 DlssNr::ResolveInputStates_Dx12(bool interop)
 ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12GraphicsCommandList* commandList,
                                NVSDK_NGX_Parameter* parameters, bool beforeUpscale, unsigned int featureFlags,
                                ID3D12CommandQueue* timingQueue, bool interop, bool rayReconstruction,
-                               uint64_t submissionEpoch)
+                               uint64_t submissionEpoch, DlssNr::ColorExtent postOutput, bool resolvedPostSrColor,
+                               DlssNr::ColorExtent featureExtent)
 {
     auto* color = NrResource(parameters, NVSDK_NGX_Parameter_Color, "DLSSD.Color");
     auto* depth = NrResource(parameters, NVSDK_NGX_Parameter_Depth, "DLSSD.Depth");
@@ -94,6 +98,8 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
 
     DlssNrFrameInfo frame {};
     frame.BeforeUpscale = beforeUpscale;
+    frame.ResolvedPostSrColor = DlssNr::LightingResolvedSource(resolvedPostSrColor, beforeUpscale, interop,
+                                                               postOutput.width || postOutput.height);
     frame.PrivateColorCopy = beforeUpscale;
     frame.IndependentCommands = interop;
     frame.RayReconstruction = rayReconstruction;
@@ -101,12 +107,14 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
     frame.OutputArrivalState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     frame.DepthInverted = (featureFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     frame.MotionVectorsLowResolution = (featureFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    frame.MotionVectorsJittered = (featureFlags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
     frame.ColourIsLinearHdr = (featureFlags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
     auto* finalOutput = NrResource(parameters, NVSDK_NGX_Parameter_Output, "DLSSD.Output");
     auto* colourAuthority = finalOutput != nullptr ? finalOutput : color;
     if (colourAuthority != nullptr)
     {
-        switch (colourAuthority->GetDesc().Format)
+        const auto desc = colourAuthority->GetDesc();
+        switch (desc.Format)
         {
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
@@ -118,37 +126,51 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
         default:
             frame.ColourIsLinearHdr = false;
         }
-    }
-    if (finalOutput != nullptr)
-    {
-        frame.OutputWidth = static_cast<unsigned int>(finalOutput->GetDesc().Width);
-        frame.OutputHeight = finalOutput->GetDesc().Height;
+        if (finalOutput != nullptr)
+        {
+            frame.OutputWidth = static_cast<unsigned int>(desc.Width);
+            frame.OutputHeight = desc.Height;
+        }
     }
     unsigned int outputWidth = 0, outputHeight = 0;
     parameters->Get(NVSDK_NGX_Parameter_OutWidth, &outputWidth);
     parameters->Get(NVSDK_NGX_Parameter_OutHeight, &outputHeight);
-    if (outputWidth != 0 && outputHeight != 0)
+    // Keep a partial post-SR size invalid instead of silently promoting it to the allocation.
+    if ((outputWidth != 0 && outputHeight != 0) || (!beforeUpscale && (outputWidth != 0 || outputHeight != 0)))
     {
         frame.OutputWidth = outputWidth;
         frame.OutputHeight = outputHeight;
+    }
+    if (!beforeUpscale)
+    {
+        frame.ActiveColorWidth = postOutput.width;
+        frame.ActiveColorHeight = postOutput.height;
     }
     unsigned int reset = 0;
     parameters->Get(NVSDK_NGX_Parameter_Reset, &reset);
     frame.Reset = reset != 0;
     parameters->Get(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, &frame.FrameTimeMs);
+    const bool jitterXValid =
+        parameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.JitterX) == NVSDK_NGX_Result_Success;
+    const bool jitterYValid =
+        parameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.JitterY) == NVSDK_NGX_Result_Success;
+    frame.JitterOffsetsValid =
+        jitterXValid && jitterYValid && std::isfinite(frame.JitterX) && std::isfinite(frame.JitterY);
     parameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &frame.MvScaleX);
     parameters->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &frame.MvScaleY);
+    frame.MotionScaleValid =
+        std::isfinite(frame.MvScaleX) && std::isfinite(frame.MvScaleY) && frame.MvScaleX != 0 && frame.MvScaleY != 0;
     if (!std::isfinite(frame.MvScaleX) || frame.MvScaleX == 0.0f)
         frame.MvScaleX = 1.0f;
     if (!std::isfinite(frame.MvScaleY) || frame.MvScaleY == 0.0f)
         frame.MvScaleY = 1.0f;
     parameters->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &frame.PreExposure);
-    frame.ExposureTexture = GetUpscalerResource_Dx12(parameters, NVSDK_NGX_Parameter_ExposureTexture);
-    frame.ExposureState = states.exposure;
+    frame.ExposureTexture = exposure;
+    // RestoreInputs owns the original arrival state; the encoder receives the readable state.
+    frame.ExposureState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (frame.PreExposure <= 1e-6f)
         frame.PreExposure = 1.0f;
-    parameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &frame.RenderSubrectWidth);
-    parameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &frame.RenderSubrectHeight);
+    DlssNr::ResolveNrRenderDimensions(parameters, frame.RenderSubrectWidth, frame.RenderSubrectHeight, featureExtent);
     parameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &frame.DepthSubrectBaseX);
     parameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, &frame.DepthSubrectBaseY);
     parameters->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, &frame.MotionSubrectBaseX);
@@ -162,8 +184,11 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
     return {
         [=, &shader](ID3D12Resource* nextOutput) -> ID3D12Resource*
         {
-            if (!Config::Instance()->DlssNrEnabled.value_or_default())
+            if (!DlssNr::OwnNrEnabled())
+            {
+                shader.ResetAbortedInputHistory();
                 return nullptr;
+            }
             if (!shader.IsInit())
             {
                 LOG_WARN("DLSS-NR pass setup skipped: shader compute pipeline is not initialized");
@@ -196,6 +221,12 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
             }
             if (beforeUpscale)
                 return color;
+            if (!DlssNr::PostSrColorExtent(nextOutput->GetDesc(), frame.OutputWidth, frame.OutputHeight,
+                                           { frame.ActiveColorWidth, frame.ActiveColorHeight }))
+            {
+                shader.ReportPipelineSkip("the post-SR active colour size is invalid");
+                return nullptr;
+            }
             if (!shader.CreateBufferResource(device, nextOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
             {
                 LOG_ERROR("DLSS-NR post-upscale pass setup failed: CreateBufferResource failed on output buffer");
@@ -217,14 +248,16 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
                     D3D12_RESOURCE_STATES state;
                     bool colorMip0;
                 };
-                std::vector<Entry> resources;
+                std::array<Entry, 4> resources {};
+                size_t count = 0;
                 void Read(ID3D12Resource* resource, D3D12_RESOURCE_STATES state, bool colorMip0 = false)
                 {
                     if (resource == nullptr ||
-                        std::any_of(resources.begin(), resources.end(),
+                        std::any_of(resources.begin(), resources.begin() + count,
                                     [resource](const auto& entry) { return entry.resource == resource; }))
                         return;
-                    resources.push_back({ resource, state, colorMip0 });
+                    resources.at(count) = { resource, state, colorMip0 };
+                    ++count;
                     if (colorMip0)
                         DlssNr::TransitionActiveColor(commandList, resource, state,
                                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -233,14 +266,15 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
                 }
                 ~RestoreInputs()
                 {
-                    for (auto it = resources.rbegin(); it != resources.rend(); ++it)
+                    for (size_t i = count; i > 0; --i)
                     {
-                        if (it->colorMip0)
-                            DlssNr::TransitionActiveColor(commandList, it->resource,
-                                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, it->state);
+                        const auto& entry = resources[i - 1];
+                        if (entry.colorMip0)
+                            DlssNr::TransitionActiveColor(commandList, entry.resource,
+                                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, entry.state);
                         else
-                            NrBarrier(commandList, it->resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                      it->state);
+                            NrBarrier(commandList, entry.resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                      entry.state);
                     }
                 }
             } restore { commandList };
@@ -252,8 +286,8 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
             }
             else
                 shader.SetBufferState(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            restore.Read(depth, states.depth);
-            restore.Read(motion, states.motion);
+            restore.Read(depth, states.depth, true);
+            restore.Read(motion, states.motion, true);
             restore.Read(exposure, states.exposure);
 
             const bool result = shader.Dispatch(commandList, input, depth, motion, output, frame, timingQueue);
@@ -266,9 +300,12 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
             {
                 // A disabled/failed optional pass must still provide the next stage with the original frame.
                 shader.SetBufferState(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const auto active = DlssNr::PostSrColorExtent(output->GetDesc(), frame.OutputWidth, frame.OutputHeight,
+                                                              { frame.ActiveColorWidth, frame.ActiveColorHeight });
+                if (!active)
+                    return false;
                 NrBarrier(commandList, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-                DlssNr::CopyActiveColor(commandList, output, input,
-                                        { (unsigned) input->GetDesc().Width, input->GetDesc().Height });
+                DlssNr::CopyActiveColor(commandList, output, input, *active);
                 NrBarrier(commandList, output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             return true;
@@ -279,10 +316,10 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
 ID3D12Resource* PrepareDlssNrInput(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12GraphicsCommandList* commandList,
                                    NVSDK_NGX_Parameter* parameters, unsigned int featureFlags,
                                    ID3D12CommandQueue* timingQueue, bool interop, bool rayReconstruction,
-                                   uint64_t submissionEpoch)
+                                   uint64_t submissionEpoch, DlssNr::ColorExtent featureExtent)
 {
     auto* color = NrResource(parameters, NVSDK_NGX_Parameter_Color, "DLSSD.Color");
-    if (!Config::Instance()->DlssNrEnabled.value_or_default())
+    if (!DlssNr::OwnNrEnabled())
         return nullptr;
     if (color == nullptr)
     {
@@ -296,7 +333,7 @@ ID3D12Resource* PrepareDlssNrInput(DlssNr_Dx12& shader, ID3D12Device* device, ID
         shader.ReportPipelineSkip("the Neural Rendering shader is not initialized");
         return nullptr;
     }
-    if (!DlssNr::CanRunBeforeUpscale_Dx12(parameters))
+    if (!DlssNr::CanRunBeforeUpscale_Dx12(parameters, featureExtent))
     {
         LOG_WARN("DLSS-NR pre-SR input skipped: CanRunBeforeUpscale_Dx12 returned false");
         shader.ReportPipelineSkip("input dimensions or subrects are invalid for pre-SR NR");
@@ -314,7 +351,8 @@ ID3D12Resource* PrepareDlssNrInput(DlssNr_Dx12& shader, ID3D12Device* device, ID
 
     ShaderPipeline_Dx12 pipeline;
     pipeline.push_back(MakeDlssNrPass(shader, device, commandList, parameters, true, featureFlags, timingQueue, interop,
-                                      rayReconstruction, submissionEpoch));
+                                      rayReconstruction, submissionEpoch, DlssNr::ColorExtent {}, false,
+                                      featureExtent));
     SetupShaderPipeline(pipeline, shader.Buffer());
     if (pipeline.front().inputBuffer != nullptr && DispatchShaderPipeline(pipeline))
         return shader.Buffer();

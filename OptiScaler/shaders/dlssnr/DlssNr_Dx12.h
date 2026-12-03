@@ -18,7 +18,10 @@
 //   Resolve  proxy + model answer + untouched copy -> the frame, edited
 
 #include "DlssNr_Common.h"
+#include "DlssNr_ActiveColor.h"
 #include "DlssNr_Spatial.h"
+#include "DlssNr_DetailReuseConstants.h"
+#include "DlssNr_LightingConstants.h"
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <dlssnr/DlssNr_DescriptorSlots.h>
 #include <memory>
@@ -46,6 +49,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // any of them executes, so every pass ends up reading whichever constants were written last --
     // encode and downsample would run with the resolve's parameters.
     ID3D12Resource* _constantBuffers[DLSSNR_NUM_OF_HEAPS] = {};
+    void* _mappedConstants[DLSSNR_NUM_OF_HEAPS] = {};
 
     DlssNr::DescriptorSlots<DLSSNR_NUM_OF_HEAPS> _descriptorSlots;
 
@@ -59,20 +63,25 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     uint32_t _numThreadsY = 8;
 
     // ResidualAcrossRR v2: a second compute PSO built from dlssnr_residual.hlsl's own blob,
-    // reusing this class's root signature and descriptor table. Kept separate so the main
-    // dlssnr.hlsl blob is never regenerated (a current dxc produces materially different DXIL
-    // from the committed one). Null on backends/builds where the residual shader is absent.
+    // reusing this class's root signature and descriptor table. Null on backends/builds
+    // where the residual shader is absent.
     ID3D12PipelineState* _residualPipelineState = nullptr;
     ID3D12PipelineState* _finishedColorPipelineState = nullptr;
     ID3D12PipelineState* _spatialPipelineState = nullptr;
     ID3D12PipelineState* _spatialGuidesPipelineState = nullptr;
     ID3D12PipelineState* _denoiseFirstPipelineState = nullptr;
+    ID3D12PipelineState* _detailReusePipelineState = nullptr;
+    ID3D12PipelineState* _lightingPipelineState = nullptr;
+    ID3D12PipelineState* _superiorLowPipelineState = nullptr;
+    ID3D12PipelineState* _superiorPipelineState = nullptr;
 
     // Caller holds the owner and state locks. All NR compute shaders share this descriptor layout.
+    bool UploadConstants(uint32_t slot, const DlssNrConstants& InConstants);
     bool DispatchCompute(ID3D12GraphicsCommandList* cmd, const DlssNrConstants& constants,
                          ID3D12PipelineState* pipeline, ID3D12Resource* source, ID3D12Resource* model,
                          ID3D12Resource* original, ID3D12Resource* motion, ID3D12Resource* previousEdit,
-                         ID3D12Resource* target, ID3D12Resource* keep, uint32_t* immutableSlot);
+                         ID3D12Resource* target, ID3D12Resource* keep, uint32_t* immutableSlot,
+                         unsigned dispatchWidth = 0, unsigned dispatchHeight = 0, bool prepareOnly = false);
 
   public:
     DlssNr_Dx12(std::string InName, ID3D12Device* InDevice);
@@ -106,22 +115,34 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     void EndInputHold(NVSDK_NGX_Parameter* params);
     bool ProcessSeam(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params, bool beforeUpscale,
                      ID3D12CommandQueue* queue, bool rayReconstruction, unsigned long long submissionEpoch,
-                     bool interop = false, uint32_t featureFlags = 0);
+                     bool interop = false, uint32_t featureFlags = 0, DlssNr::ColorExtent featureExtent = {});
     void ResetFinishedCommands(ID3D12CommandList* cmd);
+    void ResetAbortedInputHistory();
     void SubmitFinishedCommands(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
-    DlssNr::GpuSubmission BeginFinishedCommands(UINT count, ID3D12CommandList* const* lists);
+    DlssNr::GpuSubmission BeginFinishedCommands(UINT count, ID3D12CommandList* const* lists,
+                                                ID3D12CommandQueue* queue = nullptr);
+    void PrepareFinishedReplay(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
     void QuarantineFinishedCommands(UINT count, ID3D12CommandList* const* lists);
     bool WaitFinished();
+    void BeginDx11Finished(ID3D12GraphicsCommandList* commands = nullptr);
+    bool ResetStaleDx11Presentation();
+    void CompleteDx11Finished(ID3D12GraphicsCommandList* commands, ID3D12CommandQueue* queue, ID3D12Fence* fence,
+                              uint64_t value, bool executed, IDXGISwapChain* presentation, IUnknown* device,
+                              uint64_t presentationGeneration, uint64_t boundary);
+    uint64_t TakeDx11Finished(IDXGISwapChain* presentation, IUnknown* device, bool allowed, uint64_t boundary);
     void ApplyFinished(ID3D12Resource* picture, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE space,
-                       bool gameFrameHandoff = false);
-    void ApplyFinishedDx11(IDXGISwapChain* swapchain);
+                       bool gameFrameHandoff = false, IDXGISwapChain* presentation = nullptr, uint64_t dx11Frame = 0);
+    void PauseFinished(IDXGISwapChain* presentation);
+    void ApplyFinishedDx11(IDXGISwapChain* swapchain, uint64_t dx11Frame);
     std::string FinishedStatus();
     std::string DeferredStatus();
 
     struct DenoiseFirstHandoff
     {
         ID3D12Resource* color = nullptr;
+        ID3D12Resource* motion = nullptr;
         bool zeroJitter = false;
+        bool resetHistory = false; // The owned clean motion history also resets the game's consumer.
         bool replaceOutput = false;
         // A late composition/enlargement failure must not evaluate this model twice in one frame.
         bool modelEvaluated = false;
@@ -159,6 +180,16 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                               ID3D12Resource* InMotion, ID3D12Resource* OutTarget, bool finishedColor = false);
 
     bool SpatialReady();
+    bool DetailReuseReady();
+    bool LightingReady();
+    bool DispatchLighting(ID3D12GraphicsCommandList* cmd, const DlssNrLightingConstants& constants,
+                          ID3D12Resource* input, ID3D12Resource* source, ID3D12Resource* depth, ID3D12Resource* motion,
+                          ID3D12Resource* history, ID3D12Resource* target, uint32_t* immutableSlot,
+                          bool prepareOnly = false);
+    bool DispatchDetailReuse(ID3D12GraphicsCommandList* cmd, const DlssNrDetailReuseConstants& constants,
+                             ID3D12Resource* input, ID3D12Resource* answer, ID3D12Resource* history,
+                             ID3D12Resource* motion, ID3D12Resource* depth, ID3D12Resource* target,
+                             ID3D12Resource* secondary = nullptr);
     bool DispatchSpatial(ID3D12GraphicsCommandList* cmd, const DlssNr::Spatial::Constants& constants,
                          ID3D12Resource* source, ID3D12Resource* depthOrAnswer, ID3D12Resource* motion,
                          ID3D12Resource* target, ID3D12Resource* secondary = nullptr);

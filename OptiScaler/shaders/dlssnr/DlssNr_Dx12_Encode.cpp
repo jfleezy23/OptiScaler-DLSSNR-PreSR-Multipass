@@ -97,11 +97,14 @@ bool DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
 
     const auto source = cfg.DlssNrWhitePointSource.value_or_default();
     auto* gameExposure = static_cast<ID3D12Resource*>(frame.ExposureTexture);
-    const bool gameValid = gameExposure && gameExposure->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                           gameExposure->GetDesc().Width == 1 && gameExposure->GetDesc().Height == 1 &&
-                           gameExposure->GetDesc().DepthOrArraySize == 1 &&
-                           gameExposure->GetDesc().SampleDesc.Count == 1;
     const bool exposureHeld = wasHeld && nr.heldActive && nr.exposureReadable && nr.exposureSource == source;
+    bool gameValid = false;
+    if (!exposureHeld && isHdrBuffer && frame.WhitePointOverride <= 0 && source == 1 && gameExposure)
+    {
+        const auto desc = gameExposure->GetDesc();
+        gameValid = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == 1 && desc.Height == 1 &&
+                    desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
+    }
     if (exposureHeld)
     {
         context.exposure = nr.exposure;
@@ -125,13 +128,11 @@ bool DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
             bool ready = false;
             if (source == 3)
             {
-                const auto previous = targetState;
                 TransitionTarget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 meter.Mode = DlssNrMode_Meter;
                 meter.Width = meter.Height = 64;
                 ready = shader.DispatchPass(cmdList, meter, target, nullptr, nullptr, nullptr, nullptr,
                                             nr.exposureMeter, nullptr);
-                TransitionTarget(previous);
                 Barrier(cmdList, nr.exposureMeter, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 meter.Mode = DlssNrMode_AutoExposure;

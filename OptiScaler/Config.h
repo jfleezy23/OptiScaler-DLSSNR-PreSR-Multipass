@@ -2,6 +2,7 @@
 
 #include "SysUtils.h"
 #include "State.h"
+#include "dlssnr/DlssNr_Profiles.h"
 
 #include <optional>
 #include <filesystem>
@@ -257,6 +258,14 @@ class Config
     // DLSS Neural Rendering: a detail-synthesis pass over the upscaler's output. Off by default -- it is
     // an undocumented feature driven directly through its snippet, not something NVIDIA exposes.
     CustomOptional<bool> DlssNrEnabled { false };
+    // Opt-in per title: unlock and route the game's native feature 18; own NR yields while it is active.
+    CustomOptional<bool> DlssNrUnlockGameNr { false };
+    // Pay the runtime load at successful NGX init instead of the first NR create. Does not prebuild the model.
+    CustomOptional<bool> DlssNrPreload { false };
+    // Experimental F5 detail reuse. This port never combines reuse with any FG provider.
+    CustomOptional<bool> DlssNrDetailReuse { false };
+    CustomOptional<uint32_t> DlssNrDetailReuseInterval { 2 };
+    CustomOptional<uint32_t> DlssNrDetailReuseSpread { 0 }; // auto: none for 2, three frames for 3
     // Run the NR pass on the upscaler's colour input, at render resolution, immediately before SR.
     // Off uses post-upscale placement. Default is true (Pre-SR).
     CustomOptional<bool> DlssNrRunBeforeSr { true };
@@ -298,6 +307,7 @@ class Config
     // than one that does nothing.
     CustomOptional<int> DlssNrToggleKey { UnboundKey };
     CustomOptional<uint32_t> DlssNrPreset { 0 };
+    CustomOptional<bool> DlssNrExperimentalFp8TwoPass { false };
     CustomOptional<float> DlssNrIntensity { 1.0f };
     // 0 default (standard), 1 natural, 2 cinematic -- the model's own processing profiles.
     CustomOptional<uint32_t> DlssNrStyle { 0 };
@@ -341,6 +351,8 @@ class Config
 
     // Reduced output: 0 classic, 1/2 matched residual spatial/DLSS, 3/4 lighting + colour spatial/DLSS.
     CustomOptional<uint32_t> DlssNrTransfer { 1 };
+    // Optional Superior reconstruction stabilizer: DLSS preset A=1 or K=11.
+    CustomOptional<uint32_t> DlssNrSuperiorScalingPreset { 1 };
 
     // 0 normal, 1 model input, 2 model answer, 3 amplified edit.
     CustomOptional<uint32_t> DlssNrDebugView { 0 };
@@ -528,7 +540,7 @@ class Config
         L"qtwebengineprocess.exe|platformprocess.exe|bugsplathd64.exe|bssndrpt64.exe|pspcsdkappmgr.exe|pspcsdkcore.exe|"
         L"pspcsdkstttts.exe|pspcsdktelemetry.exe|pspcsdkui.exe|pspcsdkupdatechecker.exe|pspcsdkvoicechat.exe|"
         L"pspcsdkwebview.exe|windhawk.exe|vscodium.exe|crash_reporter.exe|steamerrorreporter64.exe|crashreportclient."
-        L"exe|edcefcrashpadprocess.exe|edcefrenderprocess.exe"
+        L"exe|edcefcrashpadprocess.exe|edcefrenderprocess.exe|crashclientreporter.exe"
     };
 
     // Hotfixes
@@ -771,9 +783,7 @@ class Config
     // XeMFG Unlock
     CustomOptional<bool> XeMfgUnlock { false };
     CustomOptional<int> XeMfgMaxFrames { 3 };
-    CustomOptional<bool> XeMfgExtraPacing {
-        false
-    }; // Optional VBlank synchronization for Windows DXGI (OFF recommended for native XeFG pacing)
+    CustomOptional<bool> XeMfgExtraPacing { false }; // Optional native DXGI VBlank pacing, not provider thunk hooks
 
     // DLSSG
     CustomOptional<int> FGDLSSGInterpolationCount { 1 }; // For Opti's own SL instance
@@ -836,6 +846,11 @@ class Config
     bool SaveProfile(const std::wstring& name);
     bool LoadProfile(const std::wstring& name);
     std::vector<std::string> ListProfiles();
+    bool SaveNrProfile(const std::string& name, bool overwrite, std::string& error);
+    bool LoadNrProfile(const std::string& name, std::string& error);
+    bool RevertNrProfile(std::string& error);
+    bool CanRevertNrProfile() const { return _nrProfileUndo.has_value(); }
+    std::vector<std::string> ListNrProfiles();
     bool SaveXeFG();
 
     void CheckUpscalerFiles();
@@ -850,6 +865,7 @@ class Config
 
     std::filesystem::path absoluteFileName;
     std::wstring fileName = L"OptiScaler.ini";
+    std::optional<std::function<void()>> _nrProfileUndo;
 
     bool Reload(std::filesystem::path iniPath);
 

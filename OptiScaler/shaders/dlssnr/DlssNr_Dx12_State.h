@@ -20,13 +20,22 @@
 #include <dlssnr/DlssNr_Proxy.h>
 #include <dlssnr/DlssNr_GpuLifetime.h>
 #include <dlssnr/DlssNr_PrivateCreation.h>
+#include <dlssnr/DlssNr_SuperiorPolicy.h>
 
 #include "DlssNr_Dx12.h"
 #include "DlssNr_ActiveColor.h"
 #include "DlssNr_Upscaler_Dx12.h"
 #include <dlssnr/DlssNr_Pipeline_Dx12.h>
 #include "DlssNr_Guides.h"
+#include "DlssNr_GuideCopy.h"
 #include "DlssNr_SeamClock.h"
+#include <dlssnr/DlssNrDetailReuse.h>
+#include <dlssnr/DlssNrDetailReusePolicy.h>
+#include "DlssNr_DetailReuseConstants.h"
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+#include <dlssnr/DlssNr_LightingHistory.h>
+#include <dlssnr/DlssNr_LightingPolicy.h>
+#endif
 
 #include <Config.h>
 #include <State.h>
@@ -43,7 +52,7 @@
 #include "DlssNr_ResidualPair.h"
 #include "../output_scaling/OS_Dx12.h"
 
-using DlssNr::Profiles::PassSettings;
+using DlssNr::Profiles::Dx12PassSettings;
 
 struct DlssNr_Dx12::State
 {
@@ -53,19 +62,73 @@ struct DlssNr_Dx12::State
 
     using NrState = DlssNr::Detail::ModelStateDx12;
     NrState nr;
+    DlssNr::ColorExtent featureExtent {}; // Supplied by this owner's evaluating upscaler, not global feature state.
     DlssNr_Dx12& shader;
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    struct LightingState
+    {
+        DlssNr::LightingHistoryDx12 history;
+        Microsoft::WRL::ComPtr<ID3D12Device> supportDevice;
+        std::array<std::optional<bool>, 2> formatSupport {};
+        DlssNrConstants identity {};
+        DlssNr::ModelSettings model;
+        std::array<uint32_t, 24> shape {};
+        uint64_t epoch = 1, encoded = 0;
+        bool valid = false;
+    } lighting;
+    bool LightingFormatSupported(ID3D12Device* device, DXGI_FORMAT wanted);
+    bool ProcessLighting(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* target,
+                         ID3D12Resource* source, ID3D12Resource* depth, ID3D12Resource* motion,
+                         const DlssNrFrameInfo& frame, const DlssNr::GuideRegions& guides,
+                         const DlssNrConstants& resolve, bool route, bool reset);
+#endif
+    struct ReuseState
+    {
+        DlssNrDetailReuse::Cadence cadence;
+        DlssNrDetailReuse::Decision decision;
+        DlssNrDetailReuseConstants params {};
+        DlssNr::GpuLifetime producer;
+        std::function<bool()> completed;
+        std::function<bool(ID3D12CommandQueue*)> ordered;
+        ID3D12CommandList* recording = nullptr; // normalized identity, never dereferenced
+        ID3D12Resource *detail[2] {}, *colorDepth[2] {}, *savedMotion[2] {};
+        ID3D12Resource *composed = nullptr, *estimate = nullptr, *steadied = nullptr, *shown = nullptr;
+        unsigned current = 0, motionCurrent = 0;
+        unsigned long long revision = 0;
+        std::array<uint32_t, 20> shape {};
+        DlssNrConstants identity {};
+        bool identityValid = false, allocationFailed = false;
+        bool active = false, reused = false, modelSkipped = false, composedReadable = false;
+        bool shownValid = false, steadiedReadable = false;
+        float previousJitterX = 0, previousJitterY = 0;
+    } reuse;
+    void ReleaseDetailReuse();
+    bool PrepareDetailReuse(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* input,
+                            ID3D12Resource* depth, ID3D12Resource* motion, const DlssNrFrameInfo& frame,
+                            const DlssNr::GuideRegions& guides, const DlssNrConstants& identity, unsigned passes,
+                            bool spatial, ID3D12CommandQueue* queue);
+    void CaptureDetailReuse(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, ID3D12Resource* depth,
+                            ID3D12Resource* motion, ID3D12Resource*& answer, bool succeeded);
+    void FinishDetailReuse(ID3D12GraphicsCommandList* cmd, bool succeeded);
     struct Enlarger
     {
         template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
         std::unique_ptr<DlssNr::PrivateUpscalerDx12> dlss;
         DlssNr::GpuLifetime lifetime;
         ComPtr<ID3D12Resource> input, output, depth, motion, exposure;
+        ComPtr<ID3D12Resource> superiorResidual, superiorLow;
         ComPtr<ID3D12CommandQueue> queue;
         ID3D12CommandList* creation = nullptr;
         unsigned w = 0, h = 0, outW = 0, outH = 0;
         uint64_t lastFrame = 0;
+        DlssNr::CleanMotionHistory motionHistory;
         bool submitted = false, failed = false, depthInverted = false, readable = false, reset = true;
         bool structural = false;
+        bool superior = false, superiorReadable = false, superiorLowReadable = false;
+        bool mainOnly = false;
+        unsigned preset = 0;
+        uint32_t carrierPassthrough = 0, carrierMapping = 0;
+        DlssNr::ModelSettings modelIdentity {};
         unsigned pendingSubmissions = 0;
         ~Enlarger() { dlss.reset(); } // Release NGX before its borrowed input/output resources.
     };
@@ -73,6 +136,7 @@ struct DlssNr_Dx12::State
     std::vector<std::unique_ptr<Enlarger>> retiredEnlargers;
     bool collectingEnlargers = false;
     std::string enlargementStatus;
+    bool superiorComposed = false;
     void ReleaseEnlarger();
     void CollectEnlargers();
     ID3D12Resource* EnlargeMatchedResidual(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* proxy,
@@ -95,6 +159,91 @@ struct DlssNr_Dx12::State
     unsigned pipelineCaptureRemaining = 0;
 
     unsigned long long frames = 0;
+    unsigned long long sourceSequence = 0;
+
+    // Private bounded writer-readiness diagnostic. No history surfaces are read
+    // or recycled; these observations do not establish actual filter admission.
+    struct LightingHistoryProbe
+    {
+        std::function<bool()> completed, stable, single;
+        unsigned long long previousSource = 0;
+        unsigned previousWidth = 0, previousHeight = 0;
+        unsigned samples = 0, adjacent = 0, gpuCompleted = 0, stableCompleted = 0;
+        unsigned singleCompleted = 0, lateSamples = 0, lateAdjacent = 0, lateSingleCompleted = 0;
+        unsigned long long lateReadyLow = 0, lateReadyHigh = 0, lateAdjacentLow = 0, lateAdjacentHigh = 0;
+        struct PendingObservation
+        {
+            ID3D12CommandList* commands = nullptr;
+            std::function<bool()> predecessor;
+            std::function<bool()> current;
+            unsigned sample = 0;
+            bool adjacent = false;
+        };
+        std::array<PendingObservation, 16> pending;
+        std::array<unsigned long long, 16> submissionMask {};
+        unsigned submissionObserved = 0, submissionReady = 0, submissionDiscarded = 0, submissionDropped = 0;
+        bool submissionReported = false;
+        unsigned resets = 0, gaps = 0, unknown = 0, missing = 0, shapeChanges = 0;
+        bool checked = false, enabled = false;
+
+        void Stage(ID3D12CommandList* commands, bool isAdjacent, std::function<bool()> predecessor, unsigned sample,
+                   std::function<bool()> current)
+        {
+            if (!commands || !sample || sample > 1024)
+                return;
+            for (auto& item : pending)
+                if (!item.commands)
+                {
+                    item = { commands, std::move(predecessor), std::move(current), sample, isAdjacent };
+                    return;
+                }
+            ++submissionDropped; // Observation only; never interfere with the application's submission.
+        }
+        void Discard(ID3D12CommandList* commands)
+        {
+            for (auto& item : pending)
+                if (item.commands && item.commands == commands)
+                {
+                    item = {};
+                    ++submissionDiscarded;
+                }
+        }
+        template <class Matches> void ObserveSubmission(const Matches& matches)
+        {
+            for (auto& item : pending)
+            {
+                if (item.commands && (!item.current || !item.current()))
+                {
+                    item = {};
+                    ++submissionDiscarded;
+                    continue;
+                }
+                if (item.commands && matches(item.commands))
+                {
+                    const bool ready = item.adjacent && item.predecessor && item.predecessor();
+                    ++submissionObserved;
+                    submissionReady += ready;
+                    const auto bit = item.sample - 1;
+                    submissionMask[bit / 64] |= static_cast<unsigned long long>(ready) << (bit % 64);
+                    item = {}; // First matching Begin only. Replays can never resample this observation.
+                }
+            }
+        }
+        void ReportSubmission()
+        {
+            if (submissionReported || samples != 1024)
+                return;
+            for (const auto& item : pending)
+                if (item.commands)
+                    return;
+            submissionReported = true;
+            LOG_INFO("NR first-submit upper bound: samples {} observed {} ready {} discarded {} dropped {}", samples,
+                     submissionObserved, submissionReady, submissionDiscarded, submissionDropped);
+            for (unsigned word = 0; word < 16; word += 2)
+                LOG_INFO("NR first-submit mask: end {} ready {:016X} {:016X}", (word + 2) * 64, submissionMask[word],
+                         submissionMask[word + 1]);
+        }
+    } lightingHistoryProbe;
 
     // Logical frame identity for deferred pairing; feature readiness keeps the raw submission counter.
     DlssNrSeamClock seamClock;
@@ -155,7 +304,7 @@ struct DlssNr_Dx12::State
 
     bool IsTypeless(DXGI_FORMAT f);
 
-    // Creates a typed twin of a guide buffer, matching everything but the format.
+    // Creates a typed, single-mip clone of the guide's base mip.
     ID3D12Resource* CreateGuideClone(ID3D12Device* device, ID3D12Resource* source);
 
     // Typeless guides are copied into a typed resource for NGX. The clone rests in COPY_DEST.
@@ -217,6 +366,10 @@ struct DlssNr_Dx12::State
             ID3D12Resource* accumulatedEdit[2] {};
             unsigned accumulatedIndex = 0;
             bool accumulationReadable = false, accumulationValid = false;
+            float accumulationPreExposure = 1, accumulationJitterX = 0, accumulationJitterY = 0;
+            bool accumulationJitterValid = false;
+            unsigned long long accumulationSourceSequence = 0, historyGeneration = 0;
+            unsigned long long lastEvaluatedSourceSequence = 0;
             bool smallReadable = false, reset = true, failed = false;
             bool rayReconstruction = false, finishedPicture = false, privateRr = false;
             DlssNr::PrivateUpscaler backend = DlssNr::PrivateUpscaler::DLSS;
@@ -285,6 +438,7 @@ struct DlssNr_Dx12::State
             NVSDK_NGX_Parameter* caller = nullptr;
             ID3D12Resource* output = nullptr;
             float scale = 1;
+            unsigned long long sourceSequence = 0;
         } pending;
 
         void Say(const std::string& text);
@@ -337,7 +491,11 @@ struct DlssNr_Dx12::State
             // composite: raw render + edit (step 2). upscaled: the private SR output (step 1).
             // exposure: a unit exposure for upscalers that are given none and do not auto-expose.
             ID3D12Resource *clean = nullptr, *edited = nullptr, *composite = nullptr, *upscaled = nullptr,
-                           *exposure = nullptr;
+                           *exposure = nullptr, *cleanMotion = nullptr;
+            DlssNr::CleanMotionHistory motionHistory;
+            unsigned long long historyGeneration = 0;
+            unsigned long long lastDenoiseSequence = 0;
+            bool denoiseSequenceValid = false;
             std::unique_ptr<DlssNr::PrivateUpscalerDx12> denoiser, enlarger;
             DlssNr::PrivateFeatureCreation denoiserCreation, enlargerCreation;
             std::unique_ptr<DlssNrGpuTime> denoiseTime, enlargeTime;
@@ -346,7 +504,7 @@ struct DlssNr_Dx12::State
             {
                 denoiser.reset(); // NGX features go before the textures they were last evaluated with.
                 enlarger.reset();
-                for (auto* r : { clean, edited, composite, upscaled, exposure })
+                for (auto* r : { clean, edited, composite, upscaled, exposure, cleanMotion })
                     if (r)
                         r->Release();
                 if (device)
@@ -367,6 +525,10 @@ struct DlssNr_Dx12::State
             NVSDK_NGX_Parameter* caller = nullptr;
             ID3D12Resource* handedOff = nullptr; // texture lent to the game's upscale, to take back in After
             D3D12_RESOURCE_STATES handedState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ID3D12Resource* handedMotion = nullptr;
+            D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            DlssNrFrameInfo motionFrame;
+            bool commitMotion = false;
             bool replaceOutput = false;
         } pending;
 
@@ -396,6 +558,7 @@ struct DlssNr_Dx12::State
         {
             DlssNr::GpuLifetime producerLifetime;
             ComPtr<ID3D12Resource> depth, motion, linear, encoded, residual, cleanScene;
+            ComPtr<ID3D12Resource> appPicture;  // Retain the external image through asynchronous composition.
             ComPtr<ID3D12Resource> response[2]; // per-slot ping-pong; reused only after its GPU fence
             unsigned responseIndex = 0, responseWidth = 0, responseHeight = 0;
             uint64_t responseEpoch = 0;
@@ -404,6 +567,8 @@ struct DlssNr_Dx12::State
             bool cleanSceneValid = false, responseValid = false;
             ComPtr<ID3D12Fence> fence;
             ComPtr<ID3D12CommandQueue> producerQueue;
+            ComPtr<ID3D12CommandQueue> consumerQueue;
+            uint64_t consumerReady = 0; // Only a successfully signalled late submission.
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12GraphicsCommandList> commands;
             ID3D12CommandList* producer = nullptr; // identity only; never dereferenced
@@ -412,6 +577,10 @@ struct DlssNr_Dx12::State
             bool pending = false, submitted = false, residualOnly = false, sceneLinear = true;
             bool quarantined = false;
             unsigned pendingSubmissions = 0;
+            bool dx11Bridge = false;
+            uint64_t dx11Frame = 0;
+            ComPtr<ID3D12Fence> dx11SubmissionFence;
+            uint64_t dx11SubmissionValue = 0;
         };
         std::array<Slot, 4> slots;
         ComPtr<ID3D12Device> device;
@@ -429,19 +598,31 @@ struct DlssNr_Dx12::State
         Slot* heldSlot = nullptr;
         uint64_t heldSlotSerial = 0;
         uint64_t serial = 0, successes = 0;
+        bool faulted = false;
         std::string status = "Waiting for a finished picture.";
         bool reset = true;
+        IDXGISwapChain* presentationChain = nullptr; // identity only; never dereferenced
+        bool presentationPaused = false;
+        ID3D12GraphicsCommandList* dx11Recording = nullptr;
+        IDXGISwapChain* dx11Swapchain = nullptr; // identity only; never dereferenced
+        uint64_t pendingDx11Frame = 0;
+        uint64_t dx11FrameBoundary = 0;
+        uint64_t dx11PresentationGeneration = 0;
+        ComPtr<IUnknown> dx11ApplicationDevice;
+        bool dx11BridgeOwner = false;
         std::atomic<bool> tracking { false };
 
         void Say(const char* message);
 
         bool Finished(Slot& slot);
+        bool ReadyForHandoff(Slot& slot, ID3D12CommandQueue* queue);
 
         void DiscardUnsubmitted(Slot& slot);
 
         void Cancel();
+        bool Presentation(IDXGISwapChain* chain, bool paused);
 
-        bool Clone(ComPtr<ID3D12Resource>& copy, ID3D12Resource* source);
+        bool Clone(ComPtr<ID3D12Resource>& copy, ID3D12Resource* source, bool allowMultiMip = false);
 
         Slot* Acquire(ID3D12GraphicsCommandList* cmd);
 
@@ -450,7 +631,7 @@ struct DlssNr_Dx12::State
         void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool rr);
 
         bool CaptureResidual(ID3D12GraphicsCommandList* cmd, ID3D12Resource* clean, ID3D12Resource* residual,
-                             float scale, bool sceneLinear, bool reset);
+                             float scale, bool sceneLinear, bool reset, unsigned long long sourceSequence);
     };
     LateContext late { *this };
 
@@ -461,15 +642,17 @@ struct DlssNr_Dx12::State
     std::string FinishedPictureStatus();
 
     void FinishedPictureSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
-    DlssNr::GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists);
+    DlssNr::GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists,
+                                                         ID3D12CommandQueue* queue = nullptr);
+    void PrepareFinishedPictureReplay(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
     void QuarantineFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists);
 
     DXGI_COLOR_SPACE_TYPE FinishedColorSpace(IDXGISwapChain* swapchain, DXGI_FORMAT format);
 
-    void ApplyToFinishedPictureDx11(IDXGISwapChain* swapchain);
+    void ApplyToFinishedPictureDx11(IDXGISwapChain* swapchain, uint64_t dx11Frame);
 
     bool ApplyFinishedColor(ID3D12Resource* color, ID3D12CommandQueue* queue, DXGI_COLOR_SPACE_TYPE colorSpace,
-                            bool gameFrameHandoff = false);
+                            bool gameFrameHandoff = false, uint64_t dx11Frame = 0);
 
     bool PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, const DlssNrFrameInfo& frame,
                           const D3D12_RESOURCE_DESC& desc, DlssNr::ColorExtent native, DlssNr::ColorExtent work,
@@ -497,7 +680,8 @@ struct DlssNr_Dx12::State
 
     void Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* colour, ID3D12Resource* depth, ID3D12Resource* motion,
              ID3D12Resource* output, const DlssNrFrameInfo& frame, ID3D12CommandQueue* timingQueue,
-             bool* evaluatedModel = nullptr);
+             bool* evaluatedModel = nullptr, bool separateColor = false);
+    bool CanReadSeparateColor(ID3D12Resource* colour, ID3D12Resource* output, const DlssNrFrameInfo& frame) const;
 
     std::string DeferredDlssStatus();
 
@@ -509,6 +693,14 @@ struct DlssNr_Dx12::State
                           bool interop);
 
     void ReleaseResources();
+    void RetireModelResources();
+    // Off intervals are local to this evaluating owner. A transient gate or
+    // a user toggle that returns to On does not age this model's idle timer.
+    std::optional<uint64_t> inactiveSince;
+    uint64_t inactiveHistoryGeneration = 0;
+    bool inactiveResourcesRetired = false;
+    bool inactiveRetirementsPending = false;
+    void MaintainInactiveResources(const std::optional<uint64_t>& now);
 
     struct GuideReport
     {

@@ -1712,6 +1712,11 @@ void IFeature_VkwDx12::AbortPendingInterop(VkCommandBuffer InCmdBuffer, uint32_t
 {
     Vulkan_wDx12::CancelPendingSubmission(InCmdBuffer);
 
+    // CPU-accepted NR work can be abandoned before Execute, or consume incomplete bridge inputs after a queue failure.
+    // Invalidate its temporal predecessor here; ordinary resets also follow successful submissions and stay warm.
+    if (dx12Feature)
+        dx12Feature->ResetAbortedNeuralRenderingHistory();
+
     // ProcessVulkanTextures resets the command list before validation/copy setup. Close it on every aborted Evaluate so
     // the same command-list slot can be Reset safely on the next frame. No D3D12 queue wait is queued before success.
     if (Dx12CommandList[InFrame] != nullptr)

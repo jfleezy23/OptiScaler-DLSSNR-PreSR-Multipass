@@ -11,6 +11,7 @@
 #include <upscaler_time/UpscalerTime_Vk.h>
 
 #include <misc/FrameLimit.h>
+#include <misc/FrameLimitPolicy.h>
 #include "Reflex_Hooks.h"
 
 #include <spoofing/Vulkan_Spoofing.h>
@@ -313,8 +314,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
         State::Instance().swapchainApi = Vulkan;
 
     // Tick feature to let it know if it's frozen
-    if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
-        currentFeature->TickFrozenCheck();
+    State::Instance().TickCurrentFeatureMenu();
 
     VkPresentInfoKHR localPresentInfo {};
     memcpy(&localPresentInfo, pPresentInfo, sizeof(VkPresentInfoKHR));
@@ -335,7 +335,8 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     auto result = o_QueuePresentKHR(queue, &localPresentInfo);
 
     // Unsure about Vulkan Reflex fps limit and if that could be causing an issue here
-    if (!State::Instance().reflexLimitsFps)
+    if (!State::Instance().reflexLimitsFps &&
+        FrameLimitPolicy::AppliesInMode(State::Instance().externalFrameGeneration))
         FrameLimit::sleep(false);
 
     LOG_FUNC_RESULT(result);

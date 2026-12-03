@@ -28,7 +28,7 @@ cbuffer Params : register(b0)
     int Debug; // 0=off, 1=motion, 2=depth, 3=combined
 
     float MotionSharpness; // usually negative
-    float MotionTextureScale; // explicit mapping from output pixel space to motion texel space
+    float MotionTextureScaleX; // explicit mapping from output pixel space to motion texel space
     float MvScaleX;
     float MvScaleY;
     float MotionThreshold;
@@ -47,6 +47,7 @@ cbuffer Params : register(b0)
     int MotionHeight;
     int DepthWidth;
     int DepthHeight;
+    float MotionTextureScaleY;
 };
 
 #ifdef VK_MODE
@@ -195,7 +196,7 @@ float ComputeAdaptiveSharpness(int2 pixelCoord)
         }
         else
         {
-            float2 mvf = (float2(pixelCoord) + 0.5) * MotionTextureScale;
+            float2 mvf = (float2(pixelCoord) + 0.5) * float2(MotionTextureScaleX, MotionTextureScaleY);
             int2 mvCoord = int2(mvf);
             mv = SafeLoadMotion(mvCoord);
         }

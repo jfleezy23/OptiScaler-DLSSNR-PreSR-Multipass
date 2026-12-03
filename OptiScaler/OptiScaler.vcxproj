@@ -235,7 +235,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
@@ -288,7 +288,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
@@ -306,7 +306,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemDefinitionGroup>
   <PropertyGroup>
     <OptiScalerRtx40Mfg Condition="'$(OptiScalerRtx40Mfg)'==''">true</OptiScalerRtx40Mfg>
+    <OptiScalerPrivateLighting Condition="'$(OptiScalerPrivateLighting)'==''">false</OptiScalerPrivateLighting>
   </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(OptiScalerPrivateLighting)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <PropertyGroup Condition="'$(OptiScalerRtx40Mfg)'=='true'">
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(OptiScalerRtx40Mfg)'=='true'">
@@ -502,6 +508,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="inputs\FG\FfxApi_Dx12_FG.h" />
     <ClInclude Include="inputs\FfxApi_Vk.h" />
     <ClInclude Include="inputs\FG\Upscaler_Inputs_Dx12.h" />
+    <ClInclude Include="inputs\NgxDx12Session.h" />
     <ClInclude Include="inputs\NVNGX_DLSS.h" />
     <ClInclude Include="inputs\XeSS_Base.h" />
     <ClInclude Include="inputs\XeSS_Common.h" />
@@ -589,6 +596,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="menu\menu_dx_base.h" />
     <ClInclude Include="menu\menu_common.h" />
+    <ClInclude Include="menu\MenuLayout.h" />
+    <ClInclude Include="menu\ScopedCollapsingHeader.h" />
     <ClInclude Include="menu\menu_viewport.h" />
     <ClInclude Include="menu\menu_dx11.h" />
     <ClInclude Include="menu\menu_dx12.h" />
@@ -876,6 +885,11 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNrFeature_Vk.cpp" />
     <ClCompile Include="dlssnr\DlssNrFinished_Vk.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp" />
+    <ClCompile Include="dlssnr\DlssNr_Fp8Trial.cpp" />
+    <ClCompile Include="..\standalone\NrCapture\nvfp4\NrFp8.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\DlssNr_Fp8Trial.h" />
     <ClCompile Include="dlssnr\DlssNr_Menu.cpp" />
     <ClCompile Include="inputs\NVNGX_DLSS_Dx12.cpp" />
     <ClCompile Include="dllmain.cpp" />
@@ -927,6 +941,15 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_Capture.h" />
     <ClInclude Include="dlssnr\DlssNr_PipelineCapture.h" />
     <ClCompile Include="dlssnr\DlssNr_GpuLifetime.cpp" />
+    <ClCompile Include="dlssnr\DlssNr_LightingHistory.cpp">
+      <ExcludedFromBuild Condition="'$(OptiScalerPrivateLighting)'!='true'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="shaders\dlssnr\DlssNr_Dx12_Lighting.cpp">
+      <ExcludedFromBuild Condition="'$(OptiScalerPrivateLighting)'!='true'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClInclude Include="dlssnr\DlssNr_LightingHistory.h" />
+    <ClInclude Include="dlssnr\DlssNr_LightingPolicy.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_LightingConstants.h" />
     <ClInclude Include="dlssnr\DlssNr_DescriptorSlots.h" />
     <ClInclude Include="dlssnr\DlssNr_GpuLifetime.h" />
     <ClInclude Include="dlssnr\DlssNr_GpuSubmission.h" />
@@ -937,7 +960,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_MenuSections.h" />
     <ClCompile Include="dlssnr\DlssNr_Pipeline_Dx12.cpp" />
     <ClInclude Include="dlssnr\DlssNr_Pipeline_Dx12.h" />
+    <ClInclude Include="dlssnr\DlssNr_RenderDimensions.h" />
     <ClInclude Include="dlssnr\DlssNr_Upscaler.h" />
+    <ClInclude Include="dlssnr\DlssNr_SuperiorPolicy.h" />
+    <ClInclude Include="dlssnr\DlssNr_Profiles.h" />
+    <ClInclude Include="misc\LoaderModuleRegistry.h" />
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_superior_Shader.h" />
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_superior_low_Shader.h" />
     <ClInclude Include="dlssnr\DlssNr_PrivateCreation.h" />
     <ClInclude Include="dlssnr\DlssNr_VkExtensions.h" />
     <ClInclude Include="dlssnr\DlssNrFeature_Dx12.h" />
@@ -946,6 +975,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNrFeature_Vk_Resources.cpp" />
     <ClInclude Include="shaders\dlssnr\DlssNr_GpuTime.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Guides.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_GuideCopy.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_ResidualPair.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_SeamClock.h" />
     <ClInclude Include="shaders\dlssnr\DlssNr_Spatial.h" />
@@ -982,5 +1012,24 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dlssnr\DlssNr_FinishedReady.h" />
     <ClInclude Include="dlssnr\DlssNr_StreamlinePicture.h" />
     <ClCompile Include="dlssnr\DlssNr_StreamlinePicture.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="shaders\dlssnr\DlssNr_Dx12_DetailReuse.cpp" />
+    <ClCompile Include="dlssnr\DlssNrDetailReusePolicy.cpp" />
+    <ClInclude Include="dlssnr\DlssNrDetailReuse.h" />
+    <ClInclude Include="dlssnr\DlssNrDetailReusePolicy.h" />
+    <ClInclude Include="shaders\dlssnr\DlssNr_DetailReuseConstants.h" />
+    <ClInclude Include="shaders\dlssnr\precompile\dlssnr_detail_reuse_Shader.h" />
+    <None Include="shaders\dlssnr\precompile\dlssnr_detail_reuse.hlsl" />
+    <None Include="shaders\dlssnr\precompile\dlssnr_detail_reuse_Shader.cso" />
+    <None Include="shaders\dlssnr\precompile\dlssnr_replace_curve.hlsli" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="dlssnr\DlssNr_GameNrRuntime.cpp" />
+    <ClInclude Include="dlssnr\DlssNr_GameNrRuntime.h" />
+    <ClInclude Include="dlssnr\DlssNr_GameNr.h" />
+    <ClInclude Include="dlssnr\DlssNr_OwnNr.h" />
+    <ClInclude Include="dlssnr\DlssNr_DriverGate.h" />
+    <ClInclude Include="hooks\FgGpuTimeSource.h" />
   </ItemGroup>
 </Project>

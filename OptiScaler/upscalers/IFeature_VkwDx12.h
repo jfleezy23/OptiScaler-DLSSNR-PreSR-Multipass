@@ -158,16 +158,6 @@ class IFeature_VkwDx12 : public virtual IFeature_Vk
         return CallFeature([](auto f) { return f->JitterCount(); }, size_t {});
     }
 
-    void TickFrozenCheck() override
-    {
-        if (auto feature = dx12Feature.get(); feature)
-            return feature->TickFrozenCheck();
-    };
-
-    bool IsFrozen() override
-    {
-        return CallFeature([](auto f) { return f->IsFrozen(); }, bool {});
-    };
     bool UpdateOutputResolution(const NVSDK_NGX_Parameter* InParameters) override
     {
         return CallFeature([&](auto f) { return f->UpdateOutputResolution(InParameters); }, bool {});

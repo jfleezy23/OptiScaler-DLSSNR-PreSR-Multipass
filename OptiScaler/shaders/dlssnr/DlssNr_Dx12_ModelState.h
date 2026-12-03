@@ -4,6 +4,7 @@
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <shaders/output_scaling/OS_Dx12.h>
 #include "DlssNr_Spatial.h"
+#include <span>
 
 namespace DlssNr::Detail
 {
@@ -13,6 +14,11 @@ struct ModelStateDx12
     // Each model pass owns its NGX feature, parameters and temporal history.
     DlssNr::Proxy::Context models[DlssNr::MaxPassCount];
     bool passCreateFailed[DlssNr::MaxPassCount] = {};
+
+    unsigned modelSlotsUsed = 0;
+    // Monotonic: failed creation and retired features can still own recordings or GPU work.
+    // Only slots never passed to Prepare are safe to exclude from hot bookkeeping.
+    auto TrackedModels() { return std::span { models }.first(modelSlotsUsed); }
 
     // The model cannot read and write one resource, so the frame is staged through these.
     ID3D12Resource* colorCopy = nullptr;
@@ -65,6 +71,8 @@ struct ModelStateDx12
 
     // The down-leg returns the model answer to native size before composition.
     ID3D12Resource* outputNative = nullptr;
+    // Optional allocation failures follow the surface set, not the NGX feature or frame.
+    bool outputNativeFailed = false;
     OS_Dx12* superDown = nullptr;
     OS_Dx12* spatialProxyDown = nullptr;
     Scaler nrScaler = Scaler::Count;
@@ -87,6 +95,7 @@ struct ModelStateDx12
         ID3D12Resource* activeColor = nullptr;
         ID3D12Resource* colorSmall = nullptr;
         ID3D12Resource* outputNative = nullptr;
+        bool outputNativeFailed = false;
     } altSurfaces;
 
     // Frame hold (design/frame-hold.md): a persistent copy of the output taken on hold-on and restored

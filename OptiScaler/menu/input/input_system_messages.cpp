@@ -715,7 +715,7 @@ LRESULT CALLBACK OptiInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
         {
             std::unique_lock lock(_state.Mutex);
-            originalWndProc = _state.OriginalWndProc;
+            originalWndProc = OriginalWindowProcLocked(hwnd);
         }
 
         if (originalWndProc != nullptr)
@@ -731,13 +731,22 @@ LRESULT CALLBACK OptiInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     {
         std::unique_lock lock(_state.Mutex);
 
-        originalWndProc = _state.OriginalWndProc;
+        originalWndProc = OriginalWindowProcLocked(hwnd);
         OPTIINPUT_LOG_VERBOSE("WndProc dispatch hwnd:{} msg:{}({:#x}) input:{} original:{} menu:{} focused:{}",
                               static_cast<void*>(hwnd), WindowMessageName(msg), static_cast<unsigned>(msg),
                               static_cast<void*>(_state.InputHwnd), reinterpret_cast<std::uintptr_t>(originalWndProc),
                               _state.MenuVisible ? 1 : 0, _state.Focused ? 1 : 0);
-        unicodeNoCharProbe = msg == WM_UNICHAR && wParam == UNICODE_NOCHAR && IsTargetWindow(hwnd);
-        handled = HandleWindowMessage(hwnd, msg, wParam, lParam, InputMessageSource::WndProc);
+        // A retained callback on an old child/window only forwards; it does not own current input state.
+        if (hwnd == _state.InputHwnd)
+        {
+            unicodeNoCharProbe = msg == WM_UNICHAR && wParam == UNICODE_NOCHAR && IsTargetWindow(hwnd);
+            handled = HandleWindowMessage(hwnd, msg, wParam, lParam, InputMessageSource::WndProc);
+        }
+        if (msg == WM_NCDESTROY)
+        {
+            handled = false; // The predecessor must receive final window teardown.
+            // DestroyWindow removes our property even if an outer subclass swallows WM_NCDESTROY.
+        }
     }
 
     if (unicodeNoCharProbe)
@@ -753,10 +762,15 @@ LRESULT CALLBACK OptiInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
     }
 
-    if (originalWndProc != nullptr)
-        return CallWindowProcW(originalWndProc, hwnd, msg, wParam, lParam);
-
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const LRESULT result = originalWndProc != nullptr ? CallWindowProcW(originalWndProc, hwnd, msg, wParam, lParam)
+                                                      : DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_NCDESTROY)
+    {
+        // The predecessor may synchronously send itself messages during final teardown.
+        std::unique_lock lock(_state.Mutex);
+        _state.OriginalWndProcs.erase(hwnd);
+    }
+    return result;
 }
 
 bool ProcessRemovedMessage(MSG* msg)

@@ -13,14 +13,30 @@ auto DlssNr_Dx12::State::LateContext::Say(const char* message) -> void
 auto DlssNr_Dx12::State::LateContext::Finished(Slot& slot) -> bool
 {
     // A completed producer can still replay its writes into these textures.
-    // Composition and reuse require reset/destruction and every execution's fence.
-    return !slot.pendingSubmissions && slot.producerLifetime.Idle() &&
+    // Recycling requires reset/destruction and every execution's fence. A trusted
+    // handoff has a separate consumption predicate, never a weaker reuse predicate.
+    return !slot.quarantined && !slot.pendingSubmissions && slot.producerLifetime.Idle() &&
            (!slot.fence ||
             (slot.fence->GetCompletedValue() != UINT64_MAX && slot.fence->GetCompletedValue() >= slot.done));
 }
 
+auto DlssNr_Dx12::State::LateContext::ReadyForHandoff(Slot& slot, ID3D12CommandQueue* queue) -> bool
+{
+    if (faulted || slot.quarantined || slot.pendingSubmissions)
+        return false;
+    if (Finished(slot))
+        return true;
+    // The producer writes precede our reads on the game queue. A later foreign
+    // replay must wait on the committed consumer fence before writing these clones.
+    return slot.submitted && queue && slot.producerQueue.Get() == queue && slot.producerLifetime.OrderedOn(queue) &&
+           (!slot.consumerReady ||
+            (slot.fence->GetCompletedValue() != UINT64_MAX && slot.fence->GetCompletedValue() >= slot.consumerReady));
+}
+
 auto DlssNr_Dx12::State::LateContext::Cancel() -> void
 {
+    pendingDx11Frame = 0;
+    dx11Swapchain = nullptr;
     // Submitted copies may still be in flight; their fences still protect reuse.
     for (auto& slot : slots)
     {
@@ -50,11 +66,39 @@ auto DlssNr_Dx12::State::LateContext::DiscardUnsubmitted(Slot& slot) -> void
     }
 }
 
-auto DlssNr_Dx12::State::LateContext::Clone(ComPtr<ID3D12Resource>& copy, ID3D12Resource* source) -> bool
+auto DlssNr_Dx12::State::LateContext::Presentation(IDXGISwapChain* chain, bool paused) -> bool
+{
+    if (!chain || (paused && presentationChain != chain))
+        return false; // Only a previously accepted application handoff may suspend this owner.
+    if (!paused && chain == presentationChain && !presentationPaused)
+        return true;
+    if (!paused && !presentationChain)
+    {
+        presentationChain = chain;
+        return true; // Initial accepted handoff has no suspended history to invalidate.
+    }
+    if (!paused)
+        presentationChain = chain;
+    presentationPaused = paused;
+    Cancel(); // Retire eligibility, not resources/allocators or fence-protected storage.
+    heldValid = false;
+    heldSlot = nullptr;
+    heldSlotSerial = 0;
+    for (auto& slot : slots)
+        slot.responseValid = slot.cleanSceneValid = false;
+    owner.nr.reset = true;
+    // Evaluate may continue while minimized. Discard those captures at the first restored boundary too.
+    Say(paused ? "Finished-picture NR paused while the game window is inactive or minimized."
+               : "Waiting for fresh input after a presentation transition.");
+    return false;
+}
+
+auto DlssNr_Dx12::State::LateContext::Clone(ComPtr<ID3D12Resource>& copy, ID3D12Resource* source, bool allowMultiMip)
+    -> bool
 {
     const auto want = source->GetDesc();
     if (want.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || want.SampleDesc.Count != 1 ||
-        want.DepthOrArraySize != 1 || want.MipLevels != 1)
+        want.DepthOrArraySize != 1 || (!allowMultiMip && want.MipLevels != 1))
         return false;
     if (copy)
     {
@@ -70,6 +114,11 @@ auto DlssNr_Dx12::State::LateContext::Clone(ComPtr<ID3D12Resource>& copy, ID3D12
 
 auto DlssNr_Dx12::State::LateContext::Acquire(ID3D12GraphicsCommandList* cmd) -> Slot*
 {
+    if (faulted)
+    {
+        Say("The finished-picture queue failed. Restart the game to retry.");
+        return nullptr;
+    }
     if (!cmd)
     {
         Say("Waiting for the DirectX 12 bridge commands.");
@@ -93,6 +142,7 @@ auto DlssNr_Dx12::State::LateContext::Acquire(ID3D12GraphicsCommandList* cmd) ->
         DiscardUnsubmitted(slot);
         if (!slot.pending && Finished(slot))
         {
+            slot.appPicture.Reset(); // Both producer replay ownership and the composition fence are retired.
             next = &slot;
             break;
         }
@@ -137,9 +187,15 @@ auto DlssNr_Dx12::State::LateContext::Arm(Slot& slot, ID3D12GraphicsCommandList*
     ID3D12GraphicsCommandList* real = nullptr;
     if (Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real))
         slot.producer = real;
+    slot.dx11Bridge = dx11Recording == cmd;
+    slot.dx11Frame = 0;
+    slot.dx11SubmissionFence.Reset();
+    slot.dx11SubmissionValue = 0;
     slot.serial = ++serial;
     slot.ready = slot.done + 1;
     slot.done = slot.ready;
+    slot.consumerQueue.Reset();
+    slot.consumerReady = 0;
     slot.submitted = false;
     slot.pending = true;
 }
@@ -162,7 +218,7 @@ auto DlssNr_Dx12::State::LateContext::Capture(ID3D12GraphicsCommandList* cmd, NV
     if (!next)
         return;
     auto& slot = *next;
-    if (!Clone(slot.depth, depth) || !Clone(slot.motion, motion))
+    if (!Clone(slot.depth, depth, true) || !Clone(slot.motion, motion, true))
     {
         Say("The game's depth or movement data is not supported.");
         return;
@@ -173,11 +229,11 @@ auto DlssNr_Dx12::State::LateContext::Capture(ID3D12GraphicsCommandList* cmd, NV
     // shader-readable copies until both the producing queue and NR have finished.
     for (auto pair : { std::pair { depth, slot.depth.Get() }, std::pair { motion, slot.motion.Get() } })
     {
-        owner.Barrier(cmd, pair.first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                      D3D12_RESOURCE_STATE_COPY_SOURCE);
-        cmd->CopyResource(pair.second, pair.first);
-        owner.Barrier(cmd, pair.first, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        DlssNr::TransitionGuideMip0(cmd, pair.first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+        DlssNr::CopyGuideMip0(cmd, pair.second, pair.first);
+        DlssNr::TransitionGuideMip0(cmd, pair.first, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         // The copy returns to COPY_DEST after the late dispatch.
     }
     slot.frame = {};
@@ -189,17 +245,25 @@ auto DlssNr_Dx12::State::LateContext::Capture(ID3D12GraphicsCommandList* cmd, NV
     params->Get(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, &frame.FrameTimeMs);
     frame.DepthInverted = (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     frame.MotionVectorsLowResolution = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    frame.MotionVectorsJittered = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+    const bool jitterXValid =
+        params->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.JitterX) == NVSDK_NGX_Result_Success;
+    const bool jitterYValid =
+        params->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.JitterY) == NVSDK_NGX_Result_Success;
+    frame.JitterOffsetsValid =
+        jitterXValid && jitterYValid && std::isfinite(frame.JitterX) && std::isfinite(frame.JitterY);
     frame.RayReconstruction = rr;
     frame.OutputWidth = (unsigned) output->GetDesc().Width;
     frame.OutputHeight = output->GetDesc().Height;
-    params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &frame.RenderSubrectWidth);
-    params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &frame.RenderSubrectHeight);
+    DlssNr::ResolveNrRenderDimensions(params, frame.RenderSubrectWidth, frame.RenderSubrectHeight, owner.featureExtent);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &frame.DepthSubrectBaseX);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, &frame.DepthSubrectBaseY);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, &frame.MotionSubrectBaseX);
     params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, &frame.MotionSubrectBaseY);
     params->Get(NVSDK_NGX_Parameter_MV_Scale_X, &frame.MvScaleX);
     params->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &frame.MvScaleY);
+    frame.MotionScaleValid =
+        std::isfinite(frame.MvScaleX) && std::isfinite(frame.MvScaleY) && frame.MvScaleX != 0 && frame.MvScaleY != 0;
     if (!std::isfinite(frame.MvScaleX) || frame.MvScaleX == 0)
         frame.MvScaleX = 1;
     if (!std::isfinite(frame.MvScaleY) || frame.MvScaleY == 0)
@@ -209,12 +273,13 @@ auto DlssNr_Dx12::State::LateContext::Capture(ID3D12GraphicsCommandList* cmd, NV
     frame.FinishedPicture = true;
     frame.OutputArrivalState = D3D12_RESOURCE_STATE_PRESENT;
     frame.SubmissionEpoch = ::State::Instance().frameCount;
+    frame.SourceSequence = owner.sourceSequence;
     Arm(slot, cmd);
 }
 
 auto DlssNr_Dx12::State::LateContext::CaptureResidual(ID3D12GraphicsCommandList* cmd, ID3D12Resource* clean,
                                                       ID3D12Resource* residual, float scale, bool sceneLinear,
-                                                      bool reset) -> bool
+                                                      bool reset, unsigned long long sourceSequence) -> bool
 {
     auto* next = Acquire(cmd);
     if (!next)
@@ -248,6 +313,7 @@ auto DlssNr_Dx12::State::LateContext::CaptureResidual(ID3D12GraphicsCommandList*
     slot.frame.PreExposure = scale;
     slot.frame.ExposureTexture = nullptr;
     slot.frame.SubmissionEpoch = ::State::Instance().frameCount;
+    slot.frame.SourceSequence = sourceSequence;
     slot.residualOnly = true;
     slot.sceneLinear = sceneLinear;
     Arm(slot, cmd);

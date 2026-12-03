@@ -18,6 +18,8 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChai
                            bool isComposition = false);
     virtual ~WrappedIDXGISwapChain4();
 
+    static void PublishFactoryPresentQueue(ID3D12CommandQueue* queue, const WrappedIDXGISwapChain4* owner = nullptr);
+
     // implement IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
     ULONG STDMETHODCALLTYPE AddRef() override;
@@ -93,13 +95,24 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChai
     LONG _refcount;
     UINT _lastFlags = 0;
 
-    IUnknown* _device = nullptr;
+    ComPtr<IUnknown> _device;
 
     HWND _handle = nullptr;
 
 #ifdef USE_LOCAL_MUTEX
     OwnedMutex _localMutex;
 #endif
+
+    bool IsCurrentSwapchain() const;
+    HRESULT LocalPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags,
+                         const DXGI_PRESENT_PARAMETERS* presentParameters, IUnknown* device, HWND hwnd, bool isUWP,
+                         uint64_t dx11Frame);
+    ComPtr<IUnknown> PresentDevice();
+    void TryPublishPresentQueue(IUnknown* expectedDevice, ID3D12CommandQueue* queue);
+    void ForgetPublishedPresentQueue();
+    void ReplacePresentQueue(ID3D12CommandQueue* queue);
+    void AdjustResizeForVsync(UINT& bufferCount, UINT& flags, bool mayChangeBufferCount);
+    void RefreshResizeState(UINT bufferCount, UINT width, UINT height, UINT flags);
 
     void CheckForHdrOutput()
     {

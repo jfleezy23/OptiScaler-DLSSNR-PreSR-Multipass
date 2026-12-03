@@ -36,6 +36,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     ID3D12Fence* Dx12Fence = nullptr;
     HANDLE Dx12FenceEvent = nullptr;
     UINT64 Dx12FenceValue = 0;
+    bool Dx12SubmissionFenceLost = false;
     UINT64 Dx12CommandAllocatorFenceValue[DX11WDX12_NUM_OF_BUFFERS] = {};
 
     Dx11WithDx12::D3D11_TEXTURE2D_RESOURCE_C dx11Color = {};
@@ -94,16 +95,6 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
         return CallFeature([](auto f) { return f->JitterCount(); }, size_t {});
     }
 
-    void TickFrozenCheck() override
-    {
-        if (auto feature = dx12Feature.get(); feature)
-            return feature->TickFrozenCheck();
-    };
-
-    bool IsFrozen() override
-    {
-        return CallFeature([](auto f) { return f->IsFrozen(); }, bool {});
-    };
     bool UpdateOutputResolution(const NVSDK_NGX_Parameter* InParameters) override
     {
         return CallFeature([&](auto f) { return f->UpdateOutputResolution(InParameters); }, bool {});

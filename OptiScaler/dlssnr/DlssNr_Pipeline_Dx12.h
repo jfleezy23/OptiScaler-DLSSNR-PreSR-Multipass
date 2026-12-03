@@ -1,6 +1,8 @@
 ﻿#pragma once
 
 #include <upscalers/ShaderPipeline_Dx12.h>
+#include <shaders/dlssnr/DlssNr_ActiveColor.h>
+#include "DlssNr_RenderDimensions.h"
 
 class DlssNr_Dx12;
 
@@ -32,15 +34,18 @@ struct InputStates_Dx12
 
 // Shared arrival-state policy for NR input copies and private upscaler guides.
 InputStates_Dx12 ResolveInputStates_Dx12(bool interop);
-bool CanRunBeforeUpscale_Dx12(NVSDK_NGX_Parameter* parameters);
+bool CanRunBeforeUpscale_Dx12(NVSDK_NGX_Parameter* parameters, ColorExtent featureExtent = {});
 } // namespace DlssNr
 
 // These adapters only translate NGX inputs and resource states. The shader owns all NR resources/history.
 ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12GraphicsCommandList* commandList,
                                NVSDK_NGX_Parameter* parameters, bool beforeUpscale, unsigned int featureFlags,
                                ID3D12CommandQueue* timingQueue = nullptr, bool interop = false,
-                               bool rayReconstruction = false, uint64_t submissionEpoch = 0);
+                               bool rayReconstruction = false, uint64_t submissionEpoch = 0,
+                               DlssNr::ColorExtent postOutput = {}, bool resolvedPostSrColor = false,
+                               DlssNr::ColorExtent featureExtent = {});
 ID3D12Resource* PrepareDlssNrInput(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12GraphicsCommandList* commandList,
                                    NVSDK_NGX_Parameter* parameters, unsigned int featureFlags,
                                    ID3D12CommandQueue* timingQueue = nullptr, bool interop = false,
-                                   bool rayReconstruction = false, uint64_t submissionEpoch = 0);
+                                   bool rayReconstruction = false, uint64_t submissionEpoch = 0,
+                                   DlssNr::ColorExtent featureExtent = {});

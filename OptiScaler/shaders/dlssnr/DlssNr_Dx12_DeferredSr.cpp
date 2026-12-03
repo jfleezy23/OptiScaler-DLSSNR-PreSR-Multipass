@@ -152,11 +152,16 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
             return;
         }
     const auto inDesc = color->GetDesc(), outDesc = output->GetDesc();
-    const auto active =
-        DlssNr::PreSrColorExtent(inDesc, UInt(source, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width),
-                                 UInt(source, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height));
-    if (!active || !DlssNr::PreSrColorExtent(outDesc, 0, 0) || inDesc.MipLevels != 1 || active->width > outDesc.Width ||
-        active->height > outDesc.Height)
+    unsigned int renderW = 0, renderH = 0;
+    DlssNr::ResolveNrRenderDimensions(source, renderW, renderH, owner.featureExtent);
+    const auto active = DlssNr::PreSrColorExtent(inDesc, renderW, renderH);
+    auto outputW = UInt(source, NVSDK_NGX_Parameter_OutWidth);
+    auto outputH = UInt(source, NVSDK_NGX_Parameter_OutHeight);
+    if (outputW == 0 || outputH == 0)
+        outputW = outputH = 0;
+    const auto outputActive = DlssNr::PreSrColorExtent(outDesc, outputW, outputH);
+    if (!active || !outputActive || inDesc.MipLevels != 1 || active->width > outputActive->width ||
+        active->height > outputActive->height)
     {
         Say("inactive: unsupported active input/output dimensions");
         return;
@@ -193,8 +198,9 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                         current->frame.rr.hardwareDepth != rrInputs.hardwareDepth)) ||
          current->finishedPicture != cfg.DlssNrFinishedPicture.value_or_default() || current->backend != backend ||
          current->device != device || current->queue != ownerQueue || current->w != active->width ||
-         current->h != active->height || current->outW != outDesc.Width || current->outH != outDesc.Height ||
-         current->inputFormat != inDesc.Format || current->outputFormat != outDesc.Format || current->flags != flags))
+         current->h != active->height || current->outW != outputActive->width ||
+         current->outH != outputActive->height || current->inputFormat != inDesc.Format ||
+         current->outputFormat != outDesc.Format || current->flags != flags))
     {
         owner.late.Cancel();
         RetireCurrent();
@@ -213,8 +219,8 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
         ownerQueue->AddRef();
         current->w = active->width;
         current->h = active->height;
-        current->outW = (unsigned) outDesc.Width;
-        current->outH = outDesc.Height;
+        current->outW = outputActive->width;
+        current->outH = outputActive->height;
         current->inputFormat = inDesc.Format;
         current->outputFormat = outDesc.Format;
         current->flags = flags;
@@ -235,6 +241,11 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
     else
         device->Release();
     auto& g = *current;
+    // Observe controls at this owner's next input. A newer request between Before/After
+    // must survive After clearing reset for the older pending evaluation.
+    if (g.historyGeneration != owner.controls.historyGeneration)
+        g.reset = true;
+    g.historyGeneration = owner.controls.historyGeneration;
     g.frame.rr = rrInputs; // Own matrix values before the game's evaluate can rewrite its parameter table.
     // These guides arrive in the game's NGX readable state. Account for aliases of the basic inputs.
     const auto rrStates = DlssNr::ResolveInputStates_Dx12(interop);
@@ -334,19 +345,35 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
     frame.BeforeUpscale = frame.PrivateColorCopy = true;
     frame.RayReconstruction = rayReconstruction;
     frame.SubmissionEpoch = submittedEpoch;
+    frame.SourceSequence = owner.sourceSequence;
     frame.RenderSubrectWidth = g.w;
     frame.RenderSubrectHeight = g.h;
     frame.OutputWidth = g.outW;
     frame.OutputHeight = g.outH;
     frame.MotionVectorsLowResolution = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    frame.MotionVectorsJittered = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+    const bool jitterXValid =
+        source->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.JitterX) == NVSDK_NGX_Result_Success;
+    const bool jitterYValid =
+        source->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.JitterY) == NVSDK_NGX_Result_Success;
+    frame.JitterOffsetsValid =
+        jitterXValid && jitterYValid && std::isfinite(frame.JitterX) && std::isfinite(frame.JitterY);
     frame.DepthInverted = (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     frame.ColourIsLinearHdr =
         ((owner.featureFlags ? owner.featureFlags : UInt(source, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags)) &
          NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0 &&
         DlssNr::FormatCanHoldLinearHdr(outDesc.Format);
     frame.Reset = UInt(source, NVSDK_NGX_Parameter_Reset) != 0 || g.reset;
-    frame.MvScaleX = Float(source, NVSDK_NGX_Parameter_MV_Scale_X, 1);
-    frame.MvScaleY = Float(source, NVSDK_NGX_Parameter_MV_Scale_Y, 1);
+    if (g.lastEvaluatedSourceSequence != 0 && (frame.SourceSequence <= g.lastEvaluatedSourceSequence ||
+                                               frame.SourceSequence - g.lastEvaluatedSourceSequence != 1))
+        frame.Reset = true;
+    if (g.accumulationValid && (frame.SourceSequence <= g.accumulationSourceSequence ||
+                                frame.SourceSequence - g.accumulationSourceSequence != 1))
+        frame.Reset = true;
+    source->Get(NVSDK_NGX_Parameter_MV_Scale_X, &frame.MvScaleX);
+    source->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &frame.MvScaleY);
+    frame.MotionScaleValid =
+        std::isfinite(frame.MvScaleX) && std::isfinite(frame.MvScaleY) && frame.MvScaleX != 0 && frame.MvScaleY != 0;
     if (!std::isfinite(frame.MvScaleX) || frame.MvScaleX == 0)
         frame.MvScaleX = 1.0f;
     if (!std::isfinite(frame.MvScaleY) || frame.MvScaleY == 0)
@@ -369,12 +396,13 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                                              [resource](const auto& entry) { return entry.first == resource; }))
                     return;
                 resources.emplace_back(resource, state);
-                owner.Barrier(cmd, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                DlssNr::TransitionGuideMip0(cmd, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             ~RestoreGuides()
             {
                 for (auto it = resources.rbegin(); it != resources.rend(); ++it)
-                    owner.Barrier(cmd, it->first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, it->second);
+                    DlssNr::TransitionGuideMip0(cmd, it->first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                it->second);
             }
         } restore { owner, cmd };
         auto read = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES state)
@@ -417,7 +445,8 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
             owner.Barrier(cmd, history, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (motion != color)
-                owner.Barrier(cmd, motion, inputStates.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                DlssNr::TransitionGuideMip0(cmd, motion, inputStates.motion,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             DlssNrConstants accum {};
             accum.Mode = DlssNrResidualMode_Accumulate;
             accum.Width = g.w;
@@ -426,16 +455,37 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
             accum.ResidualBlend = std::isfinite(configuredBlend) ? std::clamp(configuredBlend, .01f, 1.0f) : .08f;
             accum.ResidualConfidenceSensitivity = cfg.DlssNrResidualConfidenceSensitivity.value_or_default();
             accum.ResidualHistoryValid = g.accumulationValid && !frame.Reset;
+            // Mode-local constants: raw history unit conversion and raw-grid UV jitter displacement.
+            const float historyScale = frame.PreExposure / g.accumulationPreExposure;
+            accum.ResidualScale = std::isfinite(historyScale) && historyScale > 0 ? historyScale : 1;
+            if (!std::isfinite(historyScale) || historyScale <= 0)
+                accum.ResidualHistoryValid = false;
+            if (!frame.MotionVectorsJittered)
+            {
+                const float jitterX = g.accumulationJitterX - frame.JitterX;
+                const float jitterY = g.accumulationJitterY - frame.JitterY;
+                if (frame.JitterOffsetsValid && g.accumulationJitterValid && std::isfinite(jitterX) &&
+                    std::isfinite(jitterY))
+                {
+                    accum.TransferStrength = jitterX / float(g.w);
+                    accum.ColourStrength = jitterY / float(g.h);
+                }
+                else
+                    accum.ResidualHistoryValid = false;
+            }
+            if (!accum.ResidualHistoryValid)
+                frame.Reset = true;
             accum.GuideWidth = motionRegion.width;
             accum.GuideHeight = motionRegion.height;
             // v0.7.7 convention: convert the game's pixel displacement to input-frame UV displacement.
             accum.MvScaleX = frame.MvScaleX / float(g.w);
             accum.MvScaleY = frame.MvScaleY / float(g.h);
-            accumulated = motionRegion.valid() &&
+            accumulated = frame.MotionScaleValid && motionRegion.valid() &&
                           g.codec->DispatchResidualPass(cmd, accum, color, g.edited,
                                                         g.accumulatedEdit[g.accumulatedIndex], motion, history);
             if (motion != color)
-                owner.Barrier(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, inputStates.motion);
+                DlssNr::TransitionGuideMip0(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                            inputStates.motion);
             owner.Barrier(cmd, history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (accumulated)
@@ -453,7 +503,15 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                 accumulated = g.codec->DispatchResidualPass(cmd, compose, color, history, nullptr, nullptr, g.edited);
                 owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                g.accumulatedIndex = next;
+                if (accumulated)
+                {
+                    g.accumulatedIndex = next;
+                    g.accumulationPreExposure = frame.PreExposure;
+                    g.accumulationJitterX = frame.JitterX;
+                    g.accumulationJitterY = frame.JitterY;
+                    g.accumulationJitterValid = frame.JitterOffsetsValid;
+                    g.accumulationSourceSequence = frame.SourceSequence;
+                }
             }
             g.accumulationValid = accumulated;
         }
@@ -517,7 +575,7 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                                   : 60.0f * radians;
             f.cameraFovVertical = Float(source, OptiKeys::FSR_CameraFovVertical, fov);
             f.viewSpaceToMeters = Float(source, "FSR.viewSpaceToMetersFactor", 1.0f);
-            pending = { cmd, source, output, frame.PreExposure };
+            pending = { cmd, source, output, frame.PreExposure, frame.SourceSequence };
             LOG_DEBUG("DLSS-NR deferred: Before armed epoch {} preExp {:.4f} reset-carried {}", epoch,
                       frame.PreExposure, frame.Reset);
         }
@@ -570,14 +628,22 @@ auto DlssNr_Dx12::State::DeferredSrContext::After(ID3D12GraphicsCommandList* cmd
     }
     LOG_TRACE("DLSS-NR deferred: applied current-frame contribution at epoch {} (reset {})", epoch, g.reset);
     g.reset = false;
+    g.lastEvaluatedSourceSequence = pair.sourceSequence;
     if (cfg.DlssNrFinishedPicture.value_or_default())
     {
         const bool sceneLinear =
             ((owner.featureFlags ? owner.featureFlags : UInt(source, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags)) &
              NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0 &&
             DlssNr::FormatCanHoldLinearHdr(g.outputFormat);
+        const auto cleanDesc = pair.output->GetDesc();
+        if (cleanDesc.Width != g.outW || cleanDesc.Height != g.outH)
+        {
+            g.reset = true;
+            Say("inactive: finished capture requires matching logical colour/residual dimensions");
+            return;
+        }
         if (owner.late.CaptureResidual(cmd, pair.output, g.residualOutput, pair.scale, sceneLinear,
-                                       UInt(source, NVSDK_NGX_Parameter_Reset) != 0))
+                                       UInt(source, NVSDK_NGX_Parameter_Reset) != 0, pair.sourceSequence))
             Say(std::string("running: model -> private ") + g.upscaler->Name() +
                 "; changes saved for the finished picture");
         else

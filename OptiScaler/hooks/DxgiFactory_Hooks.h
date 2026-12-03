@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "SysUtils.h"
 #include "FG_Hooks.h"
 #include <dxgi1_6.h>

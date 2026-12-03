@@ -19,6 +19,8 @@ struct PrivateUpscalerCreateDx12
     // Denoise-first passes feed the game's own scene-linear colour, so SR needs the game's HDR and
     // auto-exposure creation flags. Off by default so the residual carrier keeps its LDR creation.
     bool hdr = false, autoExposure = false;
+    // Explicit private DLSS hint. Zero preserves the runtime's existing preset selection.
+    unsigned dlssPreset = 0;
 };
 struct PrivateUpscalerResourceDx12
 {

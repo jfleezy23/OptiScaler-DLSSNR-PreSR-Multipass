@@ -28,6 +28,53 @@ thread_local HMODULE callerAlias = nullptr;
 // Preserve a loader/overlay's existing IAT wrapper for ordinary path queries.
 std::atomic<decltype(&GetModuleFileNameW)> originalPathW { &GetModuleFileNameW };
 std::atomic<decltype(&GetModuleFileNameA)> originalPathA { &GetModuleFileNameA };
+std::atomic<decltype(&GetProcAddress)> originalGetProcAddress { &GetProcAddress };
+using NvapiQuery = void*(__cdecl*)(unsigned int);
+std::atomic<NvapiQuery> originalNvapiQuery { nullptr };
+std::atomic<CompatibilityRuntime::NvapiWrap> activeNvapiWrap { nullptr };
+
+void* __cdecl RuntimeNvapiQuery(unsigned int id)
+{
+    const auto query = originalNvapiQuery.load();
+    if (!query)
+        return nullptr;
+    const auto original = query(id);
+    const auto wrapNvapi = activeNvapiWrap.load();
+    return wrapNvapi ? wrapNvapi(id, original) : original;
+}
+
+bool IsSystemNvapi(HMODULE module)
+{
+    constexpr wchar_t name[] = L"\\nvapi64.dll";
+    wchar_t path[MAX_PATH + std::size(name)];
+    const auto length = GetSystemDirectoryW(path, static_cast<UINT>(std::size(path)));
+    if (!length || length + std::size(name) > std::size(path))
+        return false;
+    std::copy_n(name, std::size(name), path + length);
+    return GetModuleHandleW(path) == module;
+}
+
+FARPROC WINAPI RuntimeGetProcAddress(HMODULE module, LPCSTR name)
+{
+    const auto original = originalGetProcAddress.load()(module, name);
+    const auto wrapper = reinterpret_cast<FARPROC>(&RuntimeNvapiQuery);
+    if (!activeNvapiWrap.load() || !original || original == wrapper || !module || IS_INTRESOURCE(name) ||
+        std::strcmp(name, "nvapi_QueryInterface") != 0)
+        return original;
+
+    const DWORD error = GetLastError();
+    const bool trusted = IsSystemNvapi(module);
+    SetLastError(error);
+    if (!trusted)
+        return original;
+
+    const auto query = reinterpret_cast<NvapiQuery>(original);
+    NvapiQuery expected = nullptr;
+    if (!originalNvapiQuery.compare_exchange_strong(expected, query) && expected != query)
+        return original;
+    return wrapper;
+}
+
 DWORD WINAPI CallerPath(HMODULE queried, LPWSTR path, DWORD capacity)
 {
     const auto original = originalPathW.load();
@@ -115,12 +162,14 @@ struct CompatibilityRuntime::Module
 {
     struct Binding
     {
-        RuntimeImports::Slot slot;
+        void** slot;
         void* original;
+        void* replacement;
     };
     HMODULE handle = nullptr;
     bool borrowed = false;
     bool registered = false;
+    NvapiWrap wrapNvapi = nullptr;
     std::vector<Binding> imports;
     std::filesystem::path path;
     std::recursive_mutex mutex;
@@ -140,12 +189,14 @@ struct CompatibilityRuntime::Module
     {
         std::lock_guard registryLock(registryMutex);
         for (const auto& binding : imports)
-            ReplaceImport(binding.slot.address,
-                          binding.slot.wide ? reinterpret_cast<void*>(&CallerPath)
-                                            : reinterpret_cast<void*>(&CallerPathA),
-                          binding.original);
+            ReplaceImport(binding.slot, binding.replacement, binding.original);
         if (handle)
             FreeLibrary(handle);
+        if (wrapNvapi)
+        {
+            activeNvapiWrap = nullptr;
+            originalNvapiQuery = nullptr;
+        }
         if (registered)
         {
             moduleRegistered = false;
@@ -156,7 +207,8 @@ struct CompatibilityRuntime::Module
 
 std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::Open(const std::filesystem::path& candidate,
                                                                  ID3D12Device* device, Allocate allocate,
-                                                                 Destroy destroy, const std::filesystem::path& dataPath)
+                                                                 Destroy destroy, const std::filesystem::path& dataPath,
+                                                                 NvapiWrap wrapNvapi)
 {
     if (!device || !allocate || !destroy)
         return {};
@@ -175,7 +227,7 @@ std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::Open(const std::file
                                    loaded = liveModule.lock();
                                    return loaded || !moduleRegistered;
                                });
-        if (loaded && !std::filesystem::equivalent(loaded->path, path))
+        if (loaded && (loaded->wrapNvapi != wrapNvapi || !std::filesystem::equivalent(loaded->path, path)))
             return {};
         for (auto it = devices.begin(); it != devices.end();)
             if (it->second.expired())
@@ -192,6 +244,11 @@ std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::Open(const std::file
             // Acquire our own reference to this exact module if NGX/another loader already loaded it.
             // Its original owner keeps responsibility for device-wide shutdown.
             loaded->borrowed = GetModuleHandleExW(0, path.c_str(), &loaded->handle) != FALSE;
+            if (loaded->borrowed && wrapNvapi)
+            {
+                LOG_ERROR("NR compatibility: cannot bind FP8 after {} was loaded by another owner", path.string());
+                return {};
+            }
             if (!loaded->handle)
                 loaded->handle = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             if (!loaded->handle)
@@ -216,7 +273,8 @@ std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::Open(const std::file
             MODULEINFO image {};
             std::vector<RuntimeImports::Slot> slots;
             if (!GetModuleInformation(GetCurrentProcess(), loaded->handle, &image, sizeof(image)) ||
-                !RuntimeImports::Find({ static_cast<unsigned char*>(image.lpBaseOfDll), image.SizeOfImage }, slots))
+                !RuntimeImports::Find({ static_cast<unsigned char*>(image.lpBaseOfDll), image.SizeOfImage }, slots,
+                                      wrapNvapi != nullptr))
             {
                 LOG_ERROR("NR compatibility: invalid runtime import table in {}", path.string());
                 return {};
@@ -225,8 +283,19 @@ std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::Open(const std::file
             loaded->imports.reserve(slots.size());
             void* previousW = nullptr;
             void* previousA = nullptr;
+            void* previousProc = nullptr;
             for (const auto& slot : slots)
             {
+                if (slot.procAddress)
+                {
+                    if (previousProc || !*slot.address || *slot.address == reinterpret_cast<void*>(&RuntimeGetProcAddress))
+                    {
+                        LOG_ERROR("NR compatibility: ambiguous NVIDIA FP8 resolver import in {}", path.string());
+                        return {};
+                    }
+                    previousProc = *slot.address;
+                    continue;
+                }
                 auto*& previous = slot.wide ? previousW : previousA;
                 if (!*slot.address || (previous && previous != *slot.address))
                 {
@@ -235,27 +304,39 @@ std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::Open(const std::file
                 }
                 previous = *slot.address;
             }
+            if (wrapNvapi && !previousProc)
+            {
+                LOG_ERROR("NR compatibility: no named NVIDIA FP8 resolver import in {}", path.string());
+                return {};
+            }
             if (previousW)
                 originalPathW = reinterpret_cast<decltype(&GetModuleFileNameW)>(previousW);
             if (previousA)
                 originalPathA = reinterpret_cast<decltype(&GetModuleFileNameA)>(previousA);
+            if (previousProc)
+            {
+                originalGetProcAddress = reinterpret_cast<decltype(&GetProcAddress)>(previousProc);
+                activeNvapiWrap = loaded->wrapNvapi = wrapNvapi;
+            }
             for (const auto& slot : slots)
             {
-                auto* previous = slot.wide ? previousW : previousA;
-                if (!ReplaceImport(slot.address, previous,
-                                   slot.wide ? reinterpret_cast<void*>(&CallerPath)
-                                             : reinterpret_cast<void*>(&CallerPathA)))
+                auto* previous = slot.procAddress ? previousProc : (slot.wide ? previousW : previousA);
+                auto* replacement = slot.procAddress ? reinterpret_cast<void*>(&RuntimeGetProcAddress)
+                                                     : (slot.wide ? reinterpret_cast<void*>(&CallerPath)
+                                                                  : reinterpret_cast<void*>(&CallerPathA));
+                if (!ReplaceImport(slot.address, previous, replacement))
                 {
-                    LOG_ERROR("NR compatibility: cannot adapt caller-path import in {}", path.string());
+                    LOG_ERROR("NR compatibility: cannot adapt named import in {}", path.string());
                     return {};
                 }
-                loaded->imports.push_back({ slot, previous });
+                loaded->imports.push_back({ slot.address, previous, replacement });
             }
             liveModule = loaded;
             loaded->registered = moduleRegistered = true;
             moduleRetired.notify_all();
-            LOG_INFO("NR compatibility: {} {} with {} named caller-path imports, no helper DLL",
-                     loaded->borrowed ? "retained existing runtime" : "loaded", path.string(), slots.size());
+            LOG_INFO("NR compatibility: {} {} with {} named caller-path imports, FP8 resolver={}, no helper DLL",
+                     loaded->borrowed ? "retained existing runtime" : "loaded", path.string(),
+                     slots.size() - (previousProc ? 1 : 0), previousProc != nullptr);
         }
 
         auto owner = std::shared_ptr<CompatibilityRuntime>(new CompatibilityRuntime());
@@ -316,11 +397,11 @@ NVSDK_NGX_Result CompatibilityRuntime::Create(ID3D12GraphicsCommandList* command
 }
 
 NVSDK_NGX_Result CompatibilityRuntime::Evaluate(ID3D12GraphicsCommandList* commands, const NVSDK_NGX_Handle* feature,
-                                                NVSDK_NGX_Parameter* params)
+                                                NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback)
 {
     std::lock_guard lock(module->mutex);
     CallerScope caller;
-    return module->evaluate(commands, feature, params, nullptr);
+    return module->evaluate(commands, feature, params, callback);
 }
 
 NVSDK_NGX_Result CompatibilityRuntime::Release(NVSDK_NGX_Handle* feature)

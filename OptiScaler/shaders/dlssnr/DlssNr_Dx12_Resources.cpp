@@ -40,6 +40,7 @@ auto DlssNr_Dx12::State::ReleaseSurfacesIfFormatChanged(DXGI_FORMAT modelFormat,
         std::swap(nr.activeColor, nr.altSurfaces.activeColor);
         std::swap(nr.colorSmall, nr.altSurfaces.colorSmall);
         std::swap(nr.outputNative, nr.altSurfaces.outputNative);
+        std::swap(nr.outputNativeFailed, nr.altSurfaces.outputNativeFailed);
         nr.altSurfaces.modelFormat = currentModelFormat;
         nr.altSurfaces.nativeFormat = currentNativeFormat;
     }
@@ -68,6 +69,7 @@ auto DlssNr_Dx12::State::ReleaseSurfacesIfFormatChanged(DXGI_FORMAT modelFormat,
         nr.altSurfaces.activeColor = nr.activeColor;
         nr.altSurfaces.colorSmall = nr.colorSmall;
         nr.altSurfaces.outputNative = nr.outputNative;
+        nr.altSurfaces.outputNativeFailed = nr.outputNativeFailed;
 
         nr.output = nullptr;
         nr.passScratch = nullptr;
@@ -77,6 +79,7 @@ auto DlssNr_Dx12::State::ReleaseSurfacesIfFormatChanged(DXGI_FORMAT modelFormat,
         nr.activeColor = nullptr;
         nr.colorSmall = nullptr;
         nr.outputNative = nullptr;
+        nr.outputNativeFailed = false;
     }
 
     nr.passScratchFailed = false;
@@ -173,8 +176,12 @@ auto DlssNr_Dx12::State::IsTypeless(DXGI_FORMAT f) -> bool { return TypedGuideFo
 auto DlssNr_Dx12::State::CreateGuideClone(ID3D12Device* device, ID3D12Resource* source) -> ID3D12Resource*
 {
     D3D12_RESOURCE_DESC desc = source->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+        desc.DepthOrArraySize != 1)
+        return nullptr;
     desc.Format = TypedGuideFormat(desc.Format);
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    desc.MipLevels = 1;
 
     D3D12_HEAP_PROPERTIES heap {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -188,7 +195,7 @@ auto DlssNr_Dx12::State::CreateGuideClone(ID3D12Device* device, ID3D12Resource* 
 auto DlssNr_Dx12::State::ReadableGuide(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source,
                                        ID3D12Resource** clone) -> ID3D12Resource*
 {
-    if (source == nullptr || !IsTypeless(source->GetDesc().Format))
+    if (source == nullptr || (!IsTypeless(source->GetDesc().Format) && source->GetDesc().MipLevels == 1))
         return source;
 
     // A dynamic-resolution game reallocates its depth and motion vectors as the render size moves, so
@@ -200,7 +207,8 @@ auto DlssNr_Dx12::State::ReadableGuide(ID3D12Device* device, ID3D12GraphicsComma
         const D3D12_RESOURCE_DESC have = (*clone)->GetDesc();
         const D3D12_RESOURCE_DESC want = source->GetDesc();
 
-        if (have.Width != want.Width || have.Height != want.Height || have.Format != TypedGuideFormat(want.Format))
+        if (have.Width != want.Width || have.Height != want.Height || have.Format != TypedGuideFormat(want.Format) ||
+            have.MipLevels != 1)
         {
             // Retired, not released: the previous copy may still be in flight on the game's queue.
             ParkNrResource(*clone);
@@ -217,9 +225,11 @@ auto DlssNr_Dx12::State::ReadableGuide(ID3D12Device* device, ID3D12GraphicsComma
         LOG_DEBUG("DLSS-NR cloned a typeless guide as format {}", (int) TypedGuideFormat(source->GetDesc().Format));
     }
 
-    Barrier(cmdList, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    cmdList->CopyResource(*clone, source);
-    Barrier(cmdList, source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    DlssNr::TransitionGuideMip0(cmdList, source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+    DlssNr::CopyGuideMip0(cmdList, *clone, source);
+    DlssNr::TransitionGuideMip0(cmdList, source, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Barrier(cmdList, *clone, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return *clone;
 }
@@ -252,15 +262,34 @@ void DlssNr_Dx12::State::ReleaseSupersamplers()
 auto DlssNr_Dx12::State::ReleaseResources() -> void
 {
     std::lock_guard<std::recursive_mutex> nrLock(mutex);
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    lighting.history.DropLatest();
+    lighting.valid = false; // Keep every old slot until its exact recordings are closed and complete.
+#endif
     ReleaseEnlarger();
     enlargementStatus.clear();
+    ReleaseDetailReuse();
     deferredSr.ReleaseResources();
     denoiseFirst.ReleaseResources();
 
     lifetime.Collect();
 
-    for (auto& model : nr.models)
+    RetireModelResources();
+    captureFrames.release();
+    if (auto* timer = gpuTime.release())
+        lifetime.Retire([timer] { delete timer; });
+    if (auto* timer = ngxTime.release())
+        lifetime.Retire([timer] { delete timer; });
+    lastNgxTime.reset();
+    lastGpuTime.reset();
+}
+
+void DlssNr_Dx12::State::RetireModelResources()
+{
+    for (auto& model : nr.TrackedModels())
         model.Release();
+    // A cold model rebuild must reconsider optional passes for the current settings.
+    // The first pass's hard failure remains latched in nr.failed.
     std::fill(std::begin(nr.passCreateFailed), std::end(nr.passCreateFailed), false);
     modelRunning = false;
 
@@ -286,6 +315,7 @@ auto DlssNr_Dx12::State::ReleaseResources() -> void
     ReleaseSupersamplers();
 
     ParkNrResource(nr.outputNative);
+    nr.outputNativeFailed = false;
 
     ParkNrResource(nr.exposureMeter);
     ParkNrResource(nr.exposure);
@@ -296,12 +326,40 @@ auto DlssNr_Dx12::State::ReleaseResources() -> void
     ParkNrResource(nr.depthClone);
 
     ParkNrResource(nr.motionClone);
+}
 
-    captureFrames.release();
-    if (auto* timer = gpuTime.release())
-        lifetime.Retire([timer] { delete timer; });
-    if (auto* timer = ngxTime.release())
-        lifetime.Retire([timer] { delete timer; });
-    lastNgxTime.reset();
-    lastGpuTime.reset();
+void DlssNr_Dx12::State::MaintainInactiveResources(const std::optional<uint64_t>& now)
+{
+    if (!now)
+    {
+        inactiveSince.reset();
+        inactiveResourcesRetired = false;
+    }
+    else if (!inactiveSince || *now < *inactiveSince || inactiveHistoryGeneration != controls.historyGeneration)
+    {
+        inactiveSince = *now;
+        inactiveHistoryGeneration = controls.historyGeneration;
+    }
+    if (now && !inactiveResourcesRetired && *now - *inactiveSince >= 10'000)
+    {
+        // Old recordings remain registered even after the current model and
+        // surfaces are detached. Reset/destruction and the exact fences still gate release.
+        // Publish the transition before invoking retirement callbacks.
+        inactiveResourcesRetired = true;
+        ParkNrResource(buffer);
+        ReleaseDetailReuse();
+        RetireModelResources();
+        deferredSr.ReleaseResources();
+        inactiveRetirementsPending = true;
+    }
+    if (inactiveRetirementsPending)
+    {
+        // Completing the Off interval and completing GPU retirement are separate.
+        // In particular, ordinary NR may never use the old Deferred SR tracker.
+        bool pending = lifetime.CollectRetired();
+        pending |= deferredSr.lifetime.CollectRetired();
+        for (auto& model : nr.TrackedModels())
+            pending |= model.CollectRetired();
+        inactiveRetirementsPending = pending;
+    }
 }

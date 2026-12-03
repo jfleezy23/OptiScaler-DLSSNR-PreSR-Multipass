@@ -70,7 +70,10 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Cancel() -> void
 {
     pending = {};
     if (current)
+    {
         current->reset = true;
+        current->motionHistory.Clear();
+    }
 }
 
 auto DlssNr_Dx12::State::DenoiseFirstContext::RetireCurrent() -> void
@@ -171,7 +174,10 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
         ~ResetOnGap()
         {
             if (!state.pending.cmd && state.current)
+            {
                 state.current->reset = true;
+                state.current->motionHistory.Clear();
+            }
         }
     } resetOnGap { *this };
     lifetime.Collect();
@@ -209,11 +215,16 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
             return handoff;
         }
     const auto inDesc = color->GetDesc(), outDesc = output->GetDesc();
-    const auto active =
-        DlssNr::PreSrColorExtent(inDesc, UInt(source, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width),
-                                 UInt(source, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height));
-    if (!active || !DlssNr::PreSrColorExtent(outDesc, 0, 0) || inDesc.MipLevels != 1 || active->width > outDesc.Width ||
-        active->height > outDesc.Height)
+    unsigned int renderW = 0, renderH = 0;
+    DlssNr::ResolveNrRenderDimensions(source, renderW, renderH, owner.featureExtent);
+    const auto active = DlssNr::PreSrColorExtent(inDesc, renderW, renderH);
+    auto outputW = UInt(source, NVSDK_NGX_Parameter_OutWidth);
+    auto outputH = UInt(source, NVSDK_NGX_Parameter_OutHeight);
+    if (outputW == 0 || outputH == 0)
+        outputW = outputH = 0; // Match ordinary NR's paired allocation fallback.
+    const auto outputActive = DlssNr::PreSrColorExtent(outDesc, outputW, outputH);
+    if (!active || !outputActive || inDesc.MipLevels != 1 || active->width > outputActive->width ||
+        active->height > outputActive->height)
     {
         Say("inactive: unsupported active input/output dimensions");
         return handoff;
@@ -243,9 +254,11 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
          (privateRr && (current->rr.roughnessMode != rrInputs.roughnessMode ||
                         current->rr.hardwareDepth != rrInputs.hardwareDepth)) ||
          current->device != device || current->w != active->width || current->h != active->height ||
-         current->outW != outDesc.Width || current->outH != outDesc.Height || current->inputFormat != inDesc.Format ||
-         current->outputFormat != outDesc.Format || current->flags != key ||
-         current->colorFlags != (unsigned) inDesc.Flags || current->quality != quality))
+         current->outW != outputActive->width || current->outH != outputActive->height ||
+         current->inputFormat != inDesc.Format || current->outputFormat != outDesc.Format || current->flags != key ||
+         current->colorFlags != (unsigned) inDesc.Flags || current->quality != quality ||
+         (current->cleanMotion && (current->cleanMotion->GetDesc().Width != motion->GetDesc().Width ||
+                                   current->cleanMotion->GetDesc().Height != motion->GetDesc().Height))))
         RetireCurrent();
     if (!current)
     {
@@ -259,8 +272,8 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
         current->device = device; // takes the GetDevice reference
         current->w = active->width;
         current->h = active->height;
-        current->outW = (unsigned) outDesc.Width;
-        current->outH = outDesc.Height;
+        current->outW = outputActive->width;
+        current->outH = outputActive->height;
         current->inputFormat = inDesc.Format;
         current->outputFormat = outDesc.Format;
         current->flags = key;
@@ -284,6 +297,12 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
     else
         device->Release();
     auto& g = *current;
+    if (g.historyGeneration != owner.controls.historyGeneration)
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
+    }
+    g.historyGeneration = owner.controls.historyGeneration;
     g.rr = rrInputs; // own the matrix values before the game's evaluate can rewrite its table
     const auto inputStates = DlssNr::ResolveInputStates_Dx12(false);
     const auto arrival = inputStates.color;
@@ -362,6 +381,7 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
 
     // Step-specific resources, made the first time a step asks for them. A step change keeps the
     // 1:1 feature and its history; only the new step's own textures and upscaler are added.
+    const bool privateHistoryGap = g.step != PrivateSr;
     g.step = step;
     if (step == EditOntoRaw && !g.composite)
     {
@@ -395,7 +415,7 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
         up.outputHeight = g.outH;
         up.quality = g.quality;
         up.depthInverted = (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
-        up.jitteredMotion = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+        up.jitteredMotion = false; // The second pass consumes clean color and corrected motion.
         up.lowResolutionMotion = true;
         up.hdr = hdr;
         up.autoExposure = autoExposure;
@@ -428,13 +448,22 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
     const float exposureScale = Float(source, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1);
     const float jitterX = Float(source, NVSDK_NGX_Parameter_Jitter_Offset_X, 0);
     const float jitterY = Float(source, NVSDK_NGX_Parameter_Jitter_Offset_Y, 0);
-    float mvScaleX = Float(source, NVSDK_NGX_Parameter_MV_Scale_X, 1);
-    float mvScaleY = Float(source, NVSDK_NGX_Parameter_MV_Scale_Y, 1);
+    float rawMvScaleX = 1, rawMvScaleY = 1;
+    source->Get(NVSDK_NGX_Parameter_MV_Scale_X, &rawMvScaleX);
+    source->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &rawMvScaleY);
+    const bool motionScaleValid =
+        std::isfinite(rawMvScaleX) && std::isfinite(rawMvScaleY) && rawMvScaleX != 0 && rawMvScaleY != 0;
+    float mvScaleX = std::isfinite(rawMvScaleX) ? rawMvScaleX : 1;
+    float mvScaleY = std::isfinite(rawMvScaleY) ? rawMvScaleY : 1;
     if (mvScaleX == 0)
         mvScaleX = 1;
     if (mvScaleY == 0)
         mvScaleY = 1;
-    const bool reset = UInt(source, NVSDK_NGX_Parameter_Reset) != 0 || g.reset;
+    // The caller can skip Before (for example while output scaling is active) without
+    // retiring this generation. Observe the owner seam before evaluating the raw 1:1 history.
+    const bool sourceGap = g.denoiseSequenceValid && (owner.sourceSequence <= g.lastDenoiseSequence ||
+                                                      owner.sourceSequence - g.lastDenoiseSequence != 1);
+    const bool reset = UInt(source, NVSDK_NGX_Parameter_Reset) != 0 || g.reset || sourceGap;
     const float frameTime = Float(source, NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, 16.67f);
 
     DlssNr::PrivateUpscalerFrameDx12 f {};
@@ -474,6 +503,8 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
             Say(std::string("1:1 ") + (g.privateRr ? "RR" : "DLSS") + " evaluation failed: " + g.denoiser->Error());
             return handoff;
         }
+        g.lastDenoiseSequence = owner.sourceSequence;
+        g.denoiseSequenceValid = true;
     }
 
     // Step two: NR on the clean image. It edits a copy in place, so the clean image survives for
@@ -488,16 +519,25 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
     frame.BeforeUpscale = frame.PrivateColorCopy = true;
     frame.RayReconstruction = rayReconstruction;
     frame.SubmissionEpoch = submittedEpoch;
+    frame.SourceSequence = owner.sourceSequence;
     frame.RenderSubrectWidth = g.w;
     frame.RenderSubrectHeight = g.h;
     frame.OutputWidth = g.outW;
     frame.OutputHeight = g.outH;
     frame.MotionVectorsLowResolution = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    frame.MotionVectorsJittered = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+    const bool jitterXValid =
+        source->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.JitterX) == NVSDK_NGX_Result_Success;
+    const bool jitterYValid =
+        source->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.JitterY) == NVSDK_NGX_Result_Success;
+    frame.JitterOffsetsValid =
+        jitterXValid && jitterYValid && std::isfinite(frame.JitterX) && std::isfinite(frame.JitterY);
     frame.DepthInverted = (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     frame.ColourIsLinearHdr = hdr && DlssNr::FormatCanHoldLinearHdr(inDesc.Format);
     frame.Reset = reset;
     frame.MvScaleX = mvScaleX;
     frame.MvScaleY = mvScaleY;
+    frame.MotionScaleValid = motionScaleValid;
     frame.ExposureTexture = exposureTexture;
     frame.ExposureState = exposureState;
     frame.PreExposure = preExposure;
@@ -514,12 +554,13 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
                                              [resource](const auto& entry) { return entry.first == resource; }))
                     return;
                 resources.emplace_back(resource, state);
-                owner.Barrier(cmd, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                DlssNr::TransitionGuideMip0(cmd, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             ~RestoreGuides()
             {
                 for (auto it = resources.rbegin(); it != resources.rend(); ++it)
-                    owner.Barrier(cmd, it->first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, it->second);
+                    DlssNr::TransitionGuideMip0(cmd, it->first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                it->second);
             }
         } restore { owner, cmd };
         restore.Read(depth, depth == color ? arrival : inputStates.depth);
@@ -558,6 +599,70 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
 
     // Step three.
     std::string detail;
+    if (g.step == EditOntoRaw)
+        g.motionHistory.Clear();
+    ID3D12Resource* cleanMotion = motion;
+    const auto cleanMotionPlan = g.motionHistory.Prepare(frame, reset || (g.step == PrivateSr && privateHistoryGap));
+    if (g.step != EditOntoRaw && (!frame.MotionScaleValid || !cleanMotionPlan.valid))
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
+        Say("clean upscale needs valid source motion/jitter metadata; raw frame retained");
+        return handoff;
+    }
+    if (g.step != EditOntoRaw && frame.MotionVectorsJittered)
+    {
+        const auto md = motion->GetDesc();
+        if (md.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || md.DepthOrArraySize != 1 ||
+            md.SampleDesc.Count != 1 || md.MipLevels != 1 || md.Width < g.w || md.Height < g.h || md.Width > UINT32_MAX)
+        {
+            g.reset = true;
+            g.motionHistory.Clear();
+            Say("clean upscale needs a valid source motion allocation; raw frame retained");
+            return handoff;
+        }
+        if (!g.cleanMotion)
+            g.cleanMotion = owner.CreateScratch(g.device, DXGI_FORMAT_R32G32_FLOAT, unsigned(md.Width), md.Height,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (!g.cleanMotion)
+        {
+            g.reset = true;
+            Say("clean motion allocation failed; raw frame retained");
+            return handoff;
+        }
+        DlssNrConstants c {};
+        c.Mode = DlssNrMode_CleanMotion;
+        c.Width = unsigned(md.Width);
+        c.Height = md.Height;
+        c.WhitePoint = cleanMotionPlan.x / mvScaleX;
+        c.MaxRatio = cleanMotionPlan.y / mvScaleY;
+        c.Reserved = cleanMotionPlan.zeroMotion;
+        if (!std::isfinite(c.WhitePoint) || !std::isfinite(c.MaxRatio))
+        {
+            g.reset = true;
+            g.motionHistory.Clear();
+            Say("clean motion conversion is not finite; raw frame retained");
+            return handoff;
+        }
+        ScopedNrStateEnvelope envelope(cmd);
+        const auto motionState = motion == color ? arrival : inputStates.motion;
+        DlssNr::TransitionGuideMip0(cmd, motion, motionState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        owner.Barrier(cmd, g.cleanMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool ok =
+            owner.shader.DispatchPass(cmd, c, motion, nullptr, nullptr, nullptr, nullptr, g.cleanMotion, nullptr);
+        owner.Barrier(cmd, g.cleanMotion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        DlssNr::TransitionGuideMip0(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, motionState);
+        if (!ok)
+        {
+            g.reset = true;
+            g.motionHistory.Clear();
+            Say("clean motion preparation failed; raw frame retained");
+            return handoff;
+        }
+        cleanMotion = g.cleanMotion;
+    }
     if (g.step == GameUpscaler)
     {
         // Lent in the state the game declares for its own colour, since the upscaler backends and
@@ -567,15 +672,29 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
         pending.handedState = arrival;
         handoff.color = g.edited;
         handoff.zeroJitter = true;
+        handoff.resetHistory = cleanMotionPlan.reset;
+        if (cleanMotion != motion)
+        {
+            pending.handedMotion = cleanMotion;
+            pending.motionState = motion == color ? arrival : inputStates.motion;
+            owner.Barrier(cmd, cleanMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pending.motionState);
+            handoff.motion = cleanMotion;
+        }
+        pending.motionFrame = frame;
+        pending.commitMotion = true;
     }
     else if (g.step == PrivateSr)
     {
         ScopedNrStateEnvelope envelope(cmd);
         auto up = f;
         up.color = { g.edited, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+        if (cleanMotion != motion)
+            up.motion = { cleanMotion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
         up.output = { g.upscaled, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
         up.outputWidth = g.outW;
         up.outputHeight = g.outH;
+        // The denoiser ran in the other steps, but this private SR history skipped those frames.
+        up.reset = cleanMotionPlan.reset;
         up.jitterX = up.jitterY = 0; // the clean image carries no jitter
         up.rr = DlssNr::PrivateRrInputsDx12 {};
         g.enlargeTime->Start(cmd);
@@ -585,11 +704,13 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::Before(ID3D12GraphicsCommandList* 
             lastEnlargeTime = ms;
         if (!ok)
         {
+            g.motionHistory.Clear();
             g.failed = true;
             Say("private DLSS SR evaluation failed: " + g.enlarger->Error());
             owner.nr.reset = true;
             return handoff;
         }
+        g.motionHistory.Commit(frame);
         handoff.replaceOutput = true;
     }
     else
@@ -669,11 +790,16 @@ auto DlssNr_Dx12::State::DenoiseFirstContext::After(ID3D12GraphicsCommandList* c
     lifetime.Record(cmd);
     if (pair.handedOff)
         owner.Barrier(cmd, pair.handedOff, pair.handedState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (pair.handedMotion)
+        owner.Barrier(cmd, pair.handedMotion, pair.motionState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (!upscaled || !output || g.failed)
     {
         g.reset = true;
+        g.motionHistory.Clear();
         return;
     }
+    if (pair.commitMotion)
+        g.motionHistory.Commit(pair.motionFrame);
     if (!pair.replaceOutput)
         return;
     const auto& cfg = *Config::Instance();

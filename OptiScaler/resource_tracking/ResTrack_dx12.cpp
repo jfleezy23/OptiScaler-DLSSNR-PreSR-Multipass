@@ -9,6 +9,7 @@
 #include <Util.h>
 
 #include <menu/menu_overlay_dx.h>
+#include <menu/menu_dx12.h>
 
 #include <algorithm>
 #include <future>
@@ -119,7 +120,10 @@ static HRESULT STDMETHODCALLTYPE hkLateReset(ID3D12GraphicsCommandList* cmd, ID3
 {
     const auto result = o_LateReset(cmd, allocator, pipeline);
     if (SUCCEEDED(result))
+    {
         DlssNr::FinishedPictureResetCommandList(cmd);
+        Menu_Dx12::ResetGpuRecording(cmd);
+    }
     return result;
 }
 
@@ -701,8 +705,11 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
 
         if (!found.empty())
         {
-            auto nrSubmission = DlssNr::BeginFinishedPictureSubmission(NumCommandLists, ppCommandLists);
+            auto nrSubmission = DlssNr::BeginFinishedPictureSubmission(NumCommandLists, ppCommandLists, This);
+            auto menuSubmission = Menu_Dx12::BeginGpuSubmission(NumCommandLists, ppCommandLists);
             o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
+            if (!menuSubmission.CompleteNoThrow(This))
+                LOG_ERROR("Legacy menu submission bookkeeping failed; affected ownership remains quarantined");
             if (!nrSubmission.CompleteNoThrow(This))
                 LOG_ERROR("DLSS-NR submission bookkeeping failed after ExecuteCommandLists; affected ownership remains "
                           "quarantined");
@@ -718,8 +725,11 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
 
     LOG_TRACK("Done NumCommandLists: {}", NumCommandLists);
 
-    auto nrSubmission = DlssNr::BeginFinishedPictureSubmission(NumCommandLists, ppCommandLists);
+    auto nrSubmission = DlssNr::BeginFinishedPictureSubmission(NumCommandLists, ppCommandLists, This);
+    auto menuSubmission = Menu_Dx12::BeginGpuSubmission(NumCommandLists, ppCommandLists);
     o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
+    if (!menuSubmission.CompleteNoThrow(This))
+        LOG_ERROR("Legacy menu submission bookkeeping failed; affected ownership remains quarantined");
     if (!nrSubmission.CompleteNoThrow(This))
         LOG_ERROR(
             "DLSS-NR submission bookkeeping failed after ExecuteCommandLists; affected ownership remains quarantined");
@@ -1887,13 +1897,15 @@ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
     }
 }
 
-void ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
+bool ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
 {
     static std::mutex hookMutex;
     std::lock_guard<std::mutex> lock(hookMutex);
+    if (!device)
+        return false;
     HookToQueue(device);
     if (o_LateReset)
-        return;
+        return o_ExecuteCommandLists != nullptr;
     ID3D12CommandAllocator* allocator = nullptr;
     ID3D12GraphicsCommandList* cmd = nullptr;
     if (SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
@@ -1905,20 +1917,32 @@ void ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
             if (!CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real))
                 real = cmd;
             o_LateReset = (PFN_LateReset) (*(void***) real)[10];
-            DetourTransactionBegin();
-            DetourUpdateThread(GetCurrentThread());
-            DetourAttach(&(PVOID&) o_LateReset, hkLateReset);
-            if (DetourTransactionCommit() != NO_ERROR)
+            auto status = DetourTransactionBegin();
+            if (status == NO_ERROR)
+            {
+                status = DetourUpdateThread(GetCurrentThread());
+                if (status == NO_ERROR)
+                    status = o_LateReset ? DetourAttach(&(PVOID&) o_LateReset, hkLateReset) : ERROR_INVALID_FUNCTION;
+                if (status == NO_ERROR)
+                    status = DetourTransactionCommit();
+                else
+                    DetourTransactionAbort();
+            }
+            if (status != NO_ERROR)
                 o_LateReset = nullptr;
             cmd->Close();
             cmd->Release();
         }
         allocator->Release();
     }
+    return o_ExecuteCommandLists != nullptr && o_LateReset != nullptr;
 }
 
 void ResTrack_Dx12::HookToQueue(ID3D12Device* InDevice)
 {
+    // A nonnull original pointer must never expose an in-progress/failed install.
+    static std::mutex hookMutex;
+    std::lock_guard<std::mutex> lock(hookMutex);
     if (o_ExecuteCommandLists != nullptr)
         return;
 
@@ -1942,13 +1966,19 @@ void ResTrack_Dx12::HookToQueue(ID3D12Device* InDevice)
 
         o_ExecuteCommandLists = (PFN_ExecuteCommandLists) pVTable[10];
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-
-        if (o_ExecuteCommandLists != nullptr)
-            DetourAttach(&(PVOID&) o_ExecuteCommandLists, hkExecuteCommandLists);
-
-        auto detourResult = DetourTransactionCommit();
+        auto detourResult = DetourTransactionBegin();
+        if (detourResult == NO_ERROR)
+        {
+            detourResult = DetourUpdateThread(GetCurrentThread());
+            if (detourResult == NO_ERROR)
+                detourResult = o_ExecuteCommandLists
+                                   ? DetourAttach(&(PVOID&) o_ExecuteCommandLists, hkExecuteCommandLists)
+                                   : ERROR_INVALID_FUNCTION;
+            if (detourResult == NO_ERROR)
+                detourResult = DetourTransactionCommit();
+            else
+                DetourTransactionAbort();
+        }
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);

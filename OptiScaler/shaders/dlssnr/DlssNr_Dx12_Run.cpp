@@ -3,12 +3,25 @@
 
 auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* colour, ID3D12Resource* depth,
                              ID3D12Resource* motion, ID3D12Resource* output, const DlssNrFrameInfo& frame,
-                             ID3D12CommandQueue* timingQueue, bool* evaluatedModel) -> void
+                             ID3D12CommandQueue* timingQueue, bool* evaluatedModel, bool separateColor) -> void
 {
     if (evaluatedModel)
         *evaluatedModel = false;
     std::lock_guard<std::recursive_mutex> nrLock(mutex);
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    struct DropIncompleteLighting
+    {
+        DlssNr::LightingHistoryDx12& history;
+        bool published = false;
+        ~DropIncompleteLighting()
+        {
+            if (!published)
+                history.DropLatest();
+        }
+    } lightingFrame { lighting.history };
+#endif
     const Config& cfg = *Config::Instance();
+    superiorComposed = false;
     nr.spatialActive = false;
 
     if (nr.failed || cmdList == nullptr || colour == nullptr || depth == nullptr || motion == nullptr ||
@@ -60,18 +73,18 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
 
     auto* device = deviceRef.Get();
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
-    const auto active =
-        frame.BeforeUpscale
-            ? DlssNr::PreSrColorExtent(desc, frame.RenderSubrectWidth, frame.RenderSubrectHeight)
-            : std::optional<DlssNr::ColorExtent> { DlssNr::ColorExtent { (unsigned int) desc.Width, desc.Height } };
+    const auto active = frame.BeforeUpscale
+                            ? DlssNr::PreSrColorExtent(desc, frame.RenderSubrectWidth, frame.RenderSubrectHeight)
+                            : DlssNr::PostSrColorExtent(desc, frame.OutputWidth, frame.OutputHeight,
+                                                        { frame.ActiveColorWidth, frame.ActiveColorHeight });
     if (!active)
     {
-        ReportSkipOnce("the pre-SR active colour size is invalid");
+        ReportSkipOnce("the active colour size is invalid");
         return;
     }
     const auto width = active->width;
     const auto height = active->height;
-    const bool cropColor = frame.BeforeUpscale && (width != desc.Width || height != desc.Height);
+    const bool cropColor = width != desc.Width || height != desc.Height;
     const bool targetSupportsUav = cropColor || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 
     const auto guideDesc = depth->GetDesc();
@@ -114,7 +127,7 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     const unsigned int requestedPasses =
         std::clamp(cfg.DlssNrPasses.value_or_default(), 1u,
                    cfg.DlssNrUnlockPasses.value_or_default() ? DlssNr::MaxPassCount : DlssNr::DefaultMaxPassCount);
-    for (auto& model : nr.models)
+    for (auto& model : nr.TrackedModels())
         model.Collect();
     if ((!NVNGXProxy::IsDx12Inited() && !NVNGXProxy::InitDx12(device)) || !DlssNr::Proxy::Context::Available())
     {
@@ -158,6 +171,15 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     nr.spatialMotionW = (unsigned) motionDesc.Width;
     nr.spatialMotionH = motionDesc.Height;
     const bool spatial = spatialLayout.active && !nr.spatialFallback;
+    if (spatial && (!frame.MotionScaleValid || !frame.RenderSubrectWidth || !frame.RenderSubrectHeight ||
+                    !std::isfinite(frame.MvScaleX) || !std::isfinite(frame.MvScaleY) || frame.MvScaleX == 0 ||
+                    frame.MvScaleY == 0))
+    {
+        nr.reset = true;
+        modelRunning = false;
+        ReportSkipOnce("spatial packing needs valid render-pixel motion metadata");
+        return;
+    }
     if (!spatial && nr.spatialColor)
         ReleaseSpatialResources();
     if (spatial && (!shader.SpatialReady() || !PrepareSpatialResources(device, spatialLayout)))
@@ -253,9 +275,90 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
         }
     };
 
-    EncodeContext encoded { cmdList, device, target, targetState, frame, workScale, targetSupportsUav, spatial };
+    // Measure the immediately preceding writer before new probe allocation or
+    // logging. Parent lifetime already receives real submit/reset/quarantine
+    // notifications. This introduces no extra GPU commands, signals or waits.
+    auto& probe = lightingHistoryProbe;
+    if (!probe.checked)
+    {
+        wchar_t requested[2] {};
+        probe.enabled =
+            GetEnvironmentVariableW(L"OPTISCALER_NR_HISTORY_PROBE", requested, 2) == 1 && requested[0] == L'1';
+        probe.checked = true;
+    }
+    const bool probeRoute = !frame.BeforeUpscale && !frame.FinishedPicture && !spatial && requestedPasses == 1 &&
+                            !cfg.DlssNrDetailReuse.value_or_default() && !cfg.DlssNrDenoiseFirst.value_or_default() &&
+                            !cfg.DlssNrDeferredDlss.value_or_default() && !cfg.DlssNrHoldFrame.value_or_default();
+    const bool observeHistory = probe.enabled && probe.samples < 1024 && probeRoute;
+    const auto probeSource = frame.SourceSequence ? frame.SourceSequence : sourceSequence;
+    std::function<bool()> writerCompleted, writerStable, writerSingle, previousSingle;
+    bool previousAdjacent = false;
+    if (observeHistory)
+    {
+        const bool reset = nr.reset || frame.Reset;
+        const bool missing = !probe.previousSource;
+        const bool shapeChanged = !missing && (probe.previousWidth != width || probe.previousHeight != height);
+        const bool sequenceGap =
+            !missing && probeSource && (probeSource <= probe.previousSource || probeSource - probe.previousSource != 1);
+        const bool adjacent = !reset && probeSource && probe.previousSource && probeSource > probe.previousSource &&
+                              probeSource - probe.previousSource == 1 && probe.previousWidth == width &&
+                              probe.previousHeight == height;
+        // Two independent samples can straddle GPU completion; this is a
+        // prerequisite observation, not an atomic snapshot or read permission.
+        const bool complete = adjacent && probe.completed && probe.completed();
+        const bool stable = adjacent && probe.stable && probe.stable();
+        const bool single = adjacent && probe.single && probe.single();
+        previousAdjacent = adjacent;
+        previousSingle = std::move(probe.single);
+        ++probe.samples;
+        probe.adjacent += adjacent;
+        probe.gpuCompleted += complete;
+        probe.stableCompleted += stable;
+        probe.singleCompleted += single;
+        probe.resets += reset;
+        probe.unknown += !probeSource;
+        probe.gaps += sequenceGap && !reset;
+        probe.missing += missing && !reset && probeSource != 0;
+        probe.shapeChanges += shapeChanged && !reset;
+        // Clear immediately so any subsequent early return cannot retain a
+        // stale predecessor or callbacks beyond the observation limit.
+        probe.completed = probe.stable = {};
+        probe.previousSource = 0;
+        if (probe.samples < 1024)
+        {
+            writerCompleted = lifetime.CompletionProbe(cmdList);
+            writerStable = lifetime.StableCompletionProbe(cmdList);
+            writerSingle = lifetime.SingleSubmissionCompletionProbe(cmdList);
+        }
+        if ((probe.samples % 128) == 0)
+            LOG_INFO("NR writer-readiness prerequisite: samples {} adjacent {} GPU-complete {} stable-closed {} "
+                     "resets {} gaps {} unknown-source {} missing-prior {} shape-changes {} current-source {} "
+                     "(not filter admission)",
+                     probe.samples, probe.adjacent, probe.gpuCompleted, probe.stableCompleted, probe.resets, probe.gaps,
+                     probe.unknown, probe.missing, probe.shapeChanges, probeSource);
+    }
+    else if (probe.enabled)
+    {
+        probe.completed = probe.stable = probe.single = {};
+        probe.previousSource = 0;
+    }
+
+    // A separate producer input stays readable. The encoder's UAV restoration
+    // applies only when it also owns the composition destination's state.
+    EncodeContext encoded { cmdList,
+                            device,
+                            separateColor ? colour : target,
+                            separateColor ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : targetState,
+                            frame,
+                            workScale,
+                            !separateColor && targetSupportsUav,
+                            spatial };
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    const bool lightingReset = nr.reset || frame.Reset;
+#endif
     const bool inputEncoded = EncodeInput(encoded);
-    targetState = encoded.targetState;
+    if (!separateColor)
+        targetState = encoded.targetState;
     if (!inputEncoded)
     {
         if (spatial)
@@ -283,12 +386,15 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (reduced && !spatial && nr.colorSmall != nullptr)
+            Barrier(cmdList, nr.colorSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FinishColor(false);
         EndGpuTiming(cmdList);
-        if (depthIn == nr.depthClone)
+        if (depthIn != nullptr && depthIn == nr.depthClone)
             Barrier(cmdList, nr.depthClone, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_COPY_DEST);
-        if (motionIn == nr.motionClone)
+        if (motionIn != nullptr && motionIn == nr.motionClone)
             Barrier(cmdList, nr.motionClone, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_COPY_DEST);
         return;
@@ -298,10 +404,13 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
 
     if (spatial)
     {
+        // The warp maps native color pixels; the incoming NGX scales decode render pixels.
+        const float spatialMvX = frame.MvScaleX * (float(width) / frame.RenderSubrectWidth);
+        const float spatialMvY = frame.MvScaleY * (float(height) / frame.RenderSubrectHeight);
         const auto colorConstants =
-            DlssNr::Spatial::MakeConstants(spatialLayout, 100, guides, frame.MvScaleX, frame.MvScaleY, width, height);
+            DlssNr::Spatial::MakeConstants(spatialLayout, 100, guides, spatialMvX, spatialMvY, width, height);
         const auto guideConstants =
-            DlssNr::Spatial::MakeConstants(spatialLayout, 101, guides, frame.MvScaleX, frame.MvScaleY, width, height);
+            DlssNr::Spatial::MakeConstants(spatialLayout, 101, guides, spatialMvX, spatialMvY, width, height);
         const bool packedColor =
             shader.DispatchSpatial(cmdList, colorConstants, nr.colorCopy, nullptr, nullptr, nr.spatialColor);
         const bool packedGuides = packedColor && shader.DispatchSpatial(cmdList, guideConstants, nr.colorCopy, depthIn,
@@ -401,6 +510,9 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     int result = NVSDK_NGX_Result_Success;
     const bool enlargementReset = nr.reset;
     bool compositionSucceeded = false;
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    DlssNrConstants lightingResolve {};
+#endif
 
     DlssNr::Proxy::Frame modelFrame {};
     modelFrame.depth = depthIn;
@@ -414,13 +526,32 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     modelFrame.mvScaleX = spatial ? 1.0f : frame.MvScaleX * mvToWorkX;
     modelFrame.mvScaleY = spatial ? 1.0f : frame.MvScaleY * mvToWorkY;
 
-    for (unsigned int pass = 0; pass < effectivePasses && result == NVSDK_NGX_Result_Success; ++pass)
+    if (cfg.DlssNrDetailReuse.value_or_default() || reuse.active || reuse.modelSkipped || reuse.detail[0])
+    {
+        const auto reuseIdentity = MakeResolveConstants(encoded, effectivePasses);
+        PrepareDetailReuse(cmdList, device, modelInput, depthIn, motionIn, frame, guides, reuseIdentity,
+                           effectivePasses, spatial, timingQueue);
+        modelFrame.reset = nr.reset;
+        if (reuse.composedReadable)
+        {
+            modelFrame.motion = reuse.composed;
+            modelFrame.guides.motion = { 0, 0, guides.motion.width, guides.motion.height };
+        }
+        if (reuse.reused)
+        {
+            finalAnswer = nr.output;
+            MakeModelReadable(finalAnswer);
+            modelRunning = true; // A reprojected NR answer is available, but NGX was not evaluated.
+        }
+    }
+
+    for (unsigned int pass = 0; !reuse.reused && pass < effectivePasses && result == NVSDK_NGX_Result_Success; ++pass)
     {
         MakeModelWritable(passOutput);
         bool evaluated = false;
         modelFrame.color = passInput;
         modelFrame.output = passOutput;
-        result = static_cast<int>(nr.models[pass].Run(cmdList, device, modelFrame, PassSettings(cfg, pass),
+        result = static_cast<int>(nr.models[pass].Run(cmdList, device, modelFrame, Dx12PassSettings(cfg, pass),
                                                       frame.SubmissionEpoch, &evaluated));
         if (evaluatedModel && evaluated)
             *evaluatedModel = true;
@@ -453,6 +584,10 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     }
 
     ngxTime->End(cmdList);
+
+    if (reuse.active || reuse.modelSkipped || reuse.composedReadable)
+        CaptureDetailReuse(cmdList, modelInput, depthIn, motionIn, finalAnswer,
+                           result == NVSDK_NGX_Result_Success && finalAnswer && !clampFailed);
 
     nr.reset = clampFailed || finalAnswer == nullptr;
     bool spatialUnpacked = false;
@@ -559,8 +694,62 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
         bool enlargementReady = !spatialDownFailed;
         const auto transfer = cfg.DlssNrTransfer.value_or_default();
         bool resizeFieldReadable = false;
-        if (resolveParams.DebugView != 4 && !spatialDownFailed && DlssNrUsesDlssEnlargement(transfer) && reduced &&
-            (transfer == 2 || workScale < 1.0f))
+        ID3D12Resource* superiorLow = nullptr;
+        if (transfer == kDlssNrF5GuidedTransfer)
+        {
+            ReleaseEnlarger();
+            const bool ordinary = frame.ResolvedPostSrColor && !frame.FinishedPicture && !frame.IndependentCommands;
+            const bool supported = ordinary && !reuse.active && !reuse.reused && !spatialDownFailed &&
+                                   DlssNr::Superior::Eligible(width, height, workWidth, workHeight, frame.BeforeUpscale,
+                                                              spatial, effectivePasses);
+            resolveParams.Transfer = supported ? kDlssNrF5GuidedTransfer : 0u;
+            const std::string status = supported
+                                           ? "F5 guided residual active: edge-guided NVIDIA-style spatial transfer."
+                                           : "F5 uses Classic here (needs reduced, single-pass native post-SR DX12, "
+                                             "without reuse/compression).";
+            if (enlargementStatus != status)
+                LOG_INFO("DLSS-NR reconstruction: {}", status);
+            enlargementStatus = status;
+        }
+        else if (DlssNr::Superior::Enabled(transfer))
+        {
+            const bool ordinary = frame.ResolvedPostSrColor && !frame.FinishedPicture && !frame.IndependentCommands;
+            const bool supported = ordinary && !reuse.active && !spatialDownFailed &&
+                                   DlssNr::Superior::Eligible(width, height, workWidth, workHeight, frame.BeforeUpscale,
+                                                              spatial, effectivePasses);
+            // An optional reconstruction failure must not discard a valid NR result.
+            resolveParams.Transfer = 1;
+            if (supported && resolveParams.DebugView != 1 && resolveParams.DebugView != 2 &&
+                resolveParams.DebugView != 4)
+            {
+                auto privateResolve = resolveParams;
+                privateResolve.Transfer = DlssNr::Superior::Transfer;
+                auto* stabilized =
+                    EnlargeMatchedResidual(cmdList, device, ordinaryProxy, ordinaryAnswer, originalDepthIn,
+                                           originalMotionIn, frame, privateResolve, enlargementReset, timingQueue);
+                if (stabilized)
+                {
+                    resolveAnswer = stabilized;
+                    resolveParams.Transfer = DlssNr::Superior::Transfer;
+                    const auto settings = Dx12PassSettings(cfg, 0);
+                    const float scale = float(std::sqrt((double(workWidth) * workHeight) / (double(width) * height)));
+                    const auto gains = DlssNr::Superior::Gains(settings.style, settings.preset, enlarger->mainOnly,
+                                                               scale, settings.localStructure, settings.intensity);
+                    resolveParams.MvScaleX = gains.high;
+                    resolveParams.MvScaleY = gains.low;
+                    resolveParams.Reserved = enlarger->preset;
+                    superiorLow = enlarger->superiorLow.Get();
+                }
+            }
+            else
+            {
+                ReleaseEnlarger();
+                enlargementStatus = "Superior uses Matched residual here (needs reduced, single-pass native post-SR "
+                                    "DX12, without reuse/compression).";
+            }
+        }
+        else if (resolveParams.DebugView != 4 && !spatialDownFailed && DlssNrUsesDlssEnlargement(transfer) && reduced &&
+                 (transfer == 2 || workScale < 1.0f))
         {
             auto* enlarged =
                 EnlargeMatchedResidual(cmdList, device, ordinaryProxy, ordinaryAnswer, originalDepthIn,
@@ -605,6 +794,15 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
 
         if (targetSupportsUav)
         {
+            if (separateColor)
+            {
+                // Prefill used to order preceding accesses to this destination.
+                // Its state stays UAV now, so retain that dependency explicitly.
+                D3D12_RESOURCE_BARRIER order {};
+                order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                order.UAV.pResource = target;
+                cmdList->ResourceBarrier(1, &order);
+            }
             TransitionTarget(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         else
@@ -613,10 +811,14 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
-        const bool resolved =
-            enlargementReady && shader.DispatchPass(cmdList, resolveParams, resolveProxy, resolveAnswer,
-                                                    resolveOriginal, encoded.exposure, nullptr, resolveTarget, nullptr);
+        const bool resolved = enlargementReady &&
+                              shader.DispatchPass(cmdList, resolveParams, resolveProxy, resolveAnswer, resolveOriginal,
+                                                  encoded.exposure, superiorLow, resolveTarget, nullptr);
         compositionSucceeded = resolved;
+        superiorComposed = DlssNr::Superior::Enabled(transfer) && resolved;
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+        lightingResolve = resolveParams;
+#endif
         if (resizeFieldReadable)
             Barrier(cmdList, enlarger->input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -655,8 +857,40 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
         // Schedule matched proxy/output capture for delayed readback.
         if (captureFrames.isActive())
         {
-            captureFrames.record(cmdList, device, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, target,
-                                 targetState);
+            // The original copy remains intact only on the UAV resolve route.
+            // Raw answer means one genuine NGX evaluation, not reused, spatially
+            // unpacked, multipass or finished-picture output. No rendering changes.
+            const bool rawModel = resolved && modelRunning && effectivePasses == 1 && targetSupportsUav &&
+                                  !frame.BeforeUpscale && !frame.FinishedPicture && !spatial &&
+                                  !cfg.DlssNrDetailReuse.value_or_default() && !reuse.active && !reuse.reused;
+            std::ostringstream metadata;
+            if (rawModel)
+            {
+                metadata << "stage_semantics model_input=encoded_reduced_proxy model_output=raw_NGX_answer "
+                            "original_hdr=nonnegative_original_HDR after=composed_HDR_before_MFG\n"
+                         << "nr_run " << frames << " source_sequence " << frame.SourceSequence << " submission_epoch "
+                         << frame.SubmissionEpoch << " composition_success " << resolved << " model_evaluated "
+                         << modelRunning << " history_reset " << modelFrame.reset << '\n'
+                         << "passes " << effectivePasses << " working_scale " << workScale << " linear_hdr "
+                         << isHdrBuffer << " passthrough " << resolveParams.Passthrough << " reversible_mode "
+                         << resolveParams.ReversibleMode << " transfer " << resolveParams.Transfer << '\n'
+                         << "white_point_base " << resolveParams.WhitePoint << " exposure_mode "
+                         << resolveParams.ExposureMode << " pre_exposure " << resolveParams.PreExposure
+                         << " exposure_trim " << resolveParams.ExposureTrim << " exposure_anchor_count "
+                         << resolveParams.ExposureAnchorCount << " transfer_strength " << resolveParams.TransferStrength
+                         << " colour_strength " << resolveParams.ColourStrength << " max_ratio "
+                         << resolveParams.MaxRatio << " model_mv_scale " << modelFrame.mvScaleX << ' '
+                         << modelFrame.mvScaleY << '\n';
+            }
+            // Capture may be armed inside this Run. Before successful composition
+            // the separate destination is not initialized; outer fallback runs later.
+            const auto captureTarget = separateColor && !resolved ? colour : target;
+            const auto captureState =
+                separateColor && !resolved ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : targetState;
+            captureFrames.record(cmdList, device, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 captureTarget, captureState, rawModel ? modelInput : nullptr,
+                                 rawModel ? finalAnswer : nullptr, rawModel ? nr.hdrCopy : nullptr,
+                                 rawModel ? encoded.exposure : nullptr, metadata.str());
         }
     }
     else if (result != NVSDK_NGX_Result_Success)
@@ -679,6 +913,52 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
             LOG_ERROR("DLSS-NR evaluate returned 0x{:X} ({}); use Retry to recreate the model", (uint32_t) result,
                       NgxResultName((unsigned int) result));
         }
+    }
+
+#ifdef OPTISCALER_PRIVATE_LIGHTING_PROTOTYPE
+    if (compositionSucceeded)
+    {
+        const bool route = targetSupportsUav && !frame.BeforeUpscale && !frame.FinishedPicture && isHdrBuffer &&
+                           effectivePasses == 1 && !spatial && !reuse.active && !reuse.reused &&
+                           !cfg.DlssNrDenoiseFirst.value_or_default() && !cfg.DlssNrDeferredDlss.value_or_default() &&
+                           !cfg.DlssNrResidualAcrossRr.value_or_default() &&
+                           !cfg.DlssNrDetailReuse.value_or_default() && !cfg.DlssNrHoldFrame.value_or_default() &&
+                           cfg.DlssNrDebugView.value_or_default() == 0;
+        lightingFrame.published =
+            ProcessLighting(cmdList, device, target, nr.hdrCopy, originalDepthIn, originalMotionIn, frame, guides,
+                            lightingResolve, route, lightingReset);
+    }
+#endif
+
+    // NR lighting late readiness sample. This is an upper bound for a future
+    // CPU readback snapshot: no payload copy, new GPU command or admission yet.
+    if (observeHistory && compositionSucceeded)
+    {
+        const bool ready = previousAdjacent && previousSingle && previousSingle();
+        const auto bit = probe.lateSamples % 128;
+        if (bit == 0)
+            probe.lateReadyLow = probe.lateReadyHigh = probe.lateAdjacentLow = probe.lateAdjacentHigh = 0;
+        auto& readyWord = bit < 64 ? probe.lateReadyLow : probe.lateReadyHigh;
+        auto& adjacentWord = bit < 64 ? probe.lateAdjacentLow : probe.lateAdjacentHigh;
+        readyWord |= static_cast<unsigned long long>(ready) << (bit % 64);
+        adjacentWord |= static_cast<unsigned long long>(previousAdjacent) << (bit % 64);
+        ++probe.lateSamples;
+        probe.lateAdjacent += previousAdjacent;
+        probe.lateSingleCompleted += ready;
+        if ((probe.lateSamples % 128) == 0)
+            LOG_INFO("NR late readiness mask: end {} ready {:016X} {:016X} adjacent {:016X} {:016X}", probe.lateSamples,
+                     probe.lateReadyLow, probe.lateReadyHigh, probe.lateAdjacentLow, probe.lateAdjacentHigh);
+        if ((probe.samples % 128) == 0)
+            LOG_INFO("NR late snapshot upper bound: samples {} early-adjacent {} early-once {} late-samples {} "
+                     "late-adjacent {} late-once {} resets {} gaps {} unknown {} missing {} shape {}",
+                     probe.samples, probe.adjacent, probe.singleCompleted, probe.lateSamples, probe.lateAdjacent,
+                     probe.lateSingleCompleted, probe.resets, probe.gaps, probe.unknown, probe.missing,
+                     probe.shapeChanges);
+        ID3D12CommandList* realCommands = nullptr;
+        auto* commands =
+            Util::CheckForRealObject(__FUNCTION__, cmdList, (IUnknown**) &realCommands) ? realCommands : cmdList;
+        probe.Stage(commands, previousAdjacent, std::move(previousSingle), probe.samples,
+                    lifetime.UnsubmittedRecordingProbe(cmdList));
     }
 
     // Restore all intermediate surfaces to the UAV state expected by the next frame.
@@ -705,8 +985,29 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     // Failed evaluations leave the game's original image intact. A successful copy-back writes
     // only the active rectangle and restores both resources before DLSS consumes the image.
     FinishColor(compositionSucceeded);
+    if (reuse.active || reuse.steadiedReadable)
+        FinishDetailReuse(cmdList, compositionSucceeded);
     if (compositionSucceeded)
         ++nr.successfulDispatches;
+    if (observeHistory)
+    {
+        // Publish only a successfully composed writer. Gaps/failed evaluations
+        // are not silently interpreted as consecutive one-frame history.
+        if (compositionSucceeded && probeSource && probe.samples < 1024)
+        {
+            probe.completed = std::move(writerCompleted);
+            probe.stable = std::move(writerStable);
+            probe.single = std::move(writerSingle);
+            probe.previousSource = probeSource;
+            probe.previousWidth = width;
+            probe.previousHeight = height;
+        }
+        else
+        {
+            probe.completed = probe.stable = probe.single = {};
+            probe.previousSource = 0;
+        }
+    }
     nr.spatialActive = spatial && compositionSucceeded;
 
     EndGpuTiming(cmdList);

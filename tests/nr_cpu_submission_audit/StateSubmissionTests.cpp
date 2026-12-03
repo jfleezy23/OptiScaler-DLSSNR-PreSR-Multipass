@@ -6,10 +6,14 @@
 #include "../../OptiScaler/shaders/dlssnr/DlssNr_GpuTime.h"
 #include "../../OptiScaler/dlssnr/DlssNr_FinishedReady.h"
 #include "../../OptiScaler/dlssnr/DlssNr_Placement.h"
+#include "../../OptiScaler/dlssnr/DlssNrDetailReuse.h"
 #include <cstdlib>
 #include <cstdio>
 #include <new>
 #include <string>
+#include <span>
+#include <chrono>
+#include <thread>
 
 // External configuration/frame/logging boundary for the production selection region.
 struct CpuOption
@@ -56,6 +60,7 @@ void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 using Microsoft::WRL::ComPtr;
+struct IDXGISwapChain;
 template <class Interface> struct CpuObject : Interface
 {
     ULONG references = 1;
@@ -132,6 +137,8 @@ struct CpuQueue final : CpuObject<ID3D12CommandQueue>
     ComPtr<ID3D12Device> device;
     std::vector<SignalPoint> signals;
     bool failSignal = false;
+    bool failWait = false;
+    std::vector<SignalPoint> waits;
     explicit CpuQueue(ID3D12Device* value) : device(value) {}
     HRESULT GetDevice(REFIID, void** out) override
     {
@@ -149,6 +156,13 @@ struct CpuQueue final : CpuObject<ID3D12CommandQueue>
         if (failSignal)
             return E_FAIL;
         signals.push_back({ fence, value });
+        return S_OK;
+    }
+    HRESULT Wait(ID3D12Fence* fence, UINT64 value) override
+    {
+        if (failWait)
+            return E_FAIL;
+        waits.push_back({ fence, value });
         return S_OK;
     }
     void Complete(bool removed = false)
@@ -202,12 +216,61 @@ struct CpuCommands final : ID3D12GraphicsCommandList
     }
 };
 
+struct ModelLifetime : DlssNr::GpuLifetime
+{
+    unsigned begins = 0, resets = 0, quarantines = 0;
+    // Observe the real token without replacing its completion/quarantine behavior.
+    std::function<void(ID3D12CommandQueue*)> beforeComplete, afterComplete;
+    DlssNr::GpuSubmission BeginSubmission(UINT count, ID3D12CommandList* const* lists)
+    {
+#ifndef NR_SLOT_BENCHMARK_ITERATIONS
+        ++begins;
+#endif
+        auto token = GpuLifetime::BeginSubmission(count, lists);
+        if (!token || (!beforeComplete && !afterComplete))
+            return token;
+        return DlssNr::GpuSubmission(
+            [this, token = std::make_shared<DlssNr::GpuSubmission>(std::move(token))](ID3D12CommandQueue* queue)
+            {
+                if (beforeComplete)
+                    beforeComplete(queue);
+                token->Complete(queue);
+                if (afterComplete)
+                    afterComplete(queue);
+            });
+    }
+    void ResetRecording(ID3D12CommandList* commands)
+    {
+#ifndef NR_SLOT_BENCHMARK_ITERATIONS
+        ++resets;
+#endif
+        GpuLifetime::ResetRecording(commands);
+    }
+    bool QuarantineSubmission(UINT count, ID3D12CommandList* const* lists)
+    {
+#ifndef NR_SLOT_BENCHMARK_ITERATIONS
+        ++quarantines;
+#endif
+        return GpuLifetime::QuarantineSubmission(count, lists);
+    }
+};
+
 struct DlssNr_Dx12
 {
     struct State
     {
+#include "lighting-probe-under-test.inc"
         std::recursive_mutex mutex;
-        DlssNr::GpuLifetime lifetime;
+        ModelLifetime lifetime;
+        struct
+        {
+            ModelLifetime producer;
+            DlssNrDetailReuse::Cadence cadence;
+            std::function<bool()> completed;
+            ID3D12CommandList* recording = nullptr;
+            bool shownValid = false;
+        } reuse;
+        unsigned long long sourceSequence = 0;
         struct DeferredSr
         {
             struct Generation
@@ -229,13 +292,16 @@ struct DlssNr_Dx12
             std::vector<Generation*> retiredGenerations;
             DlssNr::GpuLifetime lifetime;
         } denoiseFirst;
-        DlssNr::GpuLifetime captureFrames;
+        ModelLifetime captureFrames;
         std::unique_ptr<DlssNrGpuTime> gpuTime, ngxTime;
         unsigned pendingSubmissions = 0;
         struct Nr
         {
-            std::array<DlssNr::GpuLifetime, 1> models;
+            std::array<ModelLifetime, 30> models;
+#include "model-range.inc"
+            Nr() { modelSlotsUsed = 1; } // Existing fixtures record directly into the first model.
             bool heldActive = true;
+            bool reset = false;
         } nr;
         struct Enlarger
         {
@@ -264,23 +330,38 @@ struct DlssNr_Dx12
             {
                 DlssNr::GpuLifetime producerLifetime;
                 bool pending = false, submitted = false, residualOnly = true, quarantined = false;
+                bool responseValid = false, cleanSceneValid = false;
                 ID3D12CommandList* producer = nullptr;
                 ComPtr<ID3D12GraphicsCommandList> commands;
+                ComPtr<ID3D12Resource> appPicture;
                 ComPtr<ID3D12CommandQueue> producerQueue;
+                ComPtr<ID3D12CommandQueue> consumerQueue;
+                uint64_t consumerReady = 0;
                 ComPtr<ID3D12Fence> fence;
                 struct Frame
                 {
                     unsigned OutputWidth = 1, OutputHeight = 1;
                     uint64_t SubmissionEpoch = 0;
+                    unsigned long long SourceSequence = 0;
                 } frame;
                 uint64_t ready = 1, done = 0, serial = 0;
                 unsigned pendingSubmissions = 0;
+                bool dx11Bridge = false;
+                uint64_t dx11Frame = 0;
+                ComPtr<ID3D12Fence> dx11SubmissionFence;
+                uint64_t dx11SubmissionValue = 0;
             };
             std::array<Slot, 4> slots;
             std::atomic_bool tracking { true };
             ComPtr<ID3D12CommandQueue> producerQueue;
             uint64_t serial = 0;
+            bool faulted = false;
             bool reset = false;
+            IDXGISwapChain* presentationChain = nullptr;
+            bool presentationPaused = false;
+            ID3D12GraphicsCommandList* dx11Recording = nullptr;
+            IDXGISwapChain* dx11Swapchain = nullptr;
+            uint64_t pendingDx11Frame = 0;
             bool reportedQueueDelay = false, heldValid = false, heldFailed = false;
             uint64_t heldGeneration = 0, heldSlotSerial = 0;
             Slot* heldSlot = nullptr;
@@ -293,7 +374,9 @@ struct DlssNr_Dx12
             void Say(const char* message) { status = message; }
             void Arm(Slot&, ID3D12GraphicsCommandList*);
             void Cancel();
+            bool Presentation(IDXGISwapChain*, bool);
             bool Finished(Slot&);
+            bool ReadyForHandoff(Slot&, ID3D12CommandQueue*);
             void DiscardUnsubmitted(Slot&);
             Slot* SelectAcquire()
             {
@@ -309,16 +392,31 @@ struct DlssNr_Dx12
 #include "late-close-under-test.inc"
             return true;
         }
-        LateContext::Slot* SelectComposition(ID3D12CommandQueue* realQueue, bool gameFrameHandoff = false)
+        void RecordCompositionImage(LateContext::Slot& slot, ID3D12Resource* color)
+        {
+#include "late-image-under-test.inc"
+            (void) cmd;
+        }
+        bool SelectCurrent(ID3D12CommandQueue* realQueue, bool gameFrameHandoff, LateContext::Slot*& selected)
         {
             struct
             {
                 unsigned Width = 1, Height = 1;
             } desc;
+            [[maybe_unused]] constexpr uint64_t dx11Frame = 0;
 #include "late-selection-under-test.inc"
-            return latest;
+            selected = latest;
+            return true;
         }
-        DlssNr::GpuSubmission BeginFinishedPictureSubmission(UINT, ID3D12CommandList* const*);
+        LateContext::Slot* SelectComposition(ID3D12CommandQueue* queue, bool handoff = false)
+        {
+            LateContext::Slot* selected = nullptr;
+            SelectCurrent(queue, handoff, selected);
+            return selected;
+        }
+        DlssNr::GpuSubmission BeginFinishedPictureSubmission(UINT, ID3D12CommandList* const*,
+                                                             ID3D12CommandQueue* = nullptr);
+        void PrepareFinishedPictureReplay(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
         void QuarantineFinishedPictureSubmission(UINT, ID3D12CommandList* const*);
     };
     State* _state = nullptr;
@@ -330,15 +428,156 @@ struct DlssNr_Dx12
 };
 
 #include "state-method-under-test.inc"
+#include "state-replay-under-test.inc"
 #include "state-quarantine-under-test.inc"
 #include "enlarger-collector-under-test.inc"
 #include "late-Arm-under-test.inc"
 #include "late-Cancel-under-test.inc"
+#include "late-Presentation-under-test.inc"
 #include "late-Finished-under-test.inc"
+#include "late-ReadyForHandoff-under-test.inc"
 #include "late-DiscardUnsubmitted-under-test.inc"
 #include "state-reset-under-test.inc"
 #include "state-wait-under-test.inc"
 #include "owner-ready-under-test.inc"
+
+// A wrong early decrement or an out-of-lock token destructor lets the provider
+// reclaim State during child cleanup. Exercise the actual callback and actual
+// provider ReadyToDestroy gate while observing the real child tokens.
+struct SubmissionCompletionFixture
+{
+    ComPtr<CpuDevice> device;
+    ComPtr<CpuQueue> queue;
+    ComPtr<CpuCommands> commands;
+    std::unique_ptr<DlssNr_Dx12::State> state = std::make_unique<DlssNr_Dx12::State>();
+    DlssNr_Dx12 owner;
+    std::array<int, 8> calls {};
+    std::array<bool, 4> released {};
+    unsigned callCount = 0;
+    bool pinsHeld = true, lockHeld = true, ownerRetained = true;
+
+    SubmissionCompletionFixture()
+    {
+        device.Attach(new CpuDevice);
+        queue.Attach(new CpuQueue(device.Get()));
+        commands.Attach(new CpuCommands);
+        owner._state = state.get();
+        state->late.tracking = false; // Ordinary NR also uses the submission callback.
+        Observe(state->reuse.producer, 1);
+        Observe(state->captureFrames, 2);
+        Observe(state->nr.models[0], 3);
+        Observe(state->lifetime, 4);
+    }
+    bool OtherThreadCanLock()
+    {
+        bool acquired = false;
+        std::thread contender(
+            [&]
+            {
+                acquired = state->mutex.try_lock();
+                if (acquired)
+                    state->mutex.unlock();
+            });
+        contender.join();
+        return acquired;
+    }
+    void Observe(ModelLifetime& tracker, int id)
+    {
+        tracker.Record(commands.Get());
+        tracker.Retire([this, id] { released[id - 1] = true; });
+        tracker.beforeComplete = [this, id](ID3D12CommandQueue* completedQueue)
+        {
+            calls[callCount++] = completedQueue ? id : -id;
+            pinsHeld &= state->pendingSubmissions == 1;
+            ownerRetained &= !owner.ReadyToDestroy();
+            lockHeld &= !OtherThreadCanLock();
+        };
+    }
+    DlssNr::GpuSubmission Begin()
+    {
+        ID3D12CommandList* lists[] { commands.Get() };
+        auto submission = state->BeginFinishedPictureSubmission(1, lists);
+        state->FinishedPictureResetCommandList(commands.Get()); // Reset races with the submitted batch.
+        return submission;
+    }
+    void Collect()
+    {
+        state->reuse.producer.Collect();
+        state->captureFrames.Collect();
+        state->nr.models[0].Collect();
+        state->lifetime.Collect();
+    }
+    bool CallsAre(std::array<int, 4> expected) const
+    {
+        return callCount == expected.size() && std::equal(expected.begin(), expected.end(), calls.begin());
+    }
+};
+
+bool CompletionFailureBalancesOwnerAndDrainsChildren(bool collectorFailure)
+{
+    SubmissionCompletionFixture f;
+    const bool unlockedBefore = f.OtherThreadCanLock();
+    auto submission = f.Begin();
+    if (collectorFailure)
+    {
+        // The real collector reserves a temporary vector after all tokens finish.
+        f.state->retiredEnlargers.push_back(std::make_unique<DlssNr_Dx12::State::Enlarger>());
+        f.state->lifetime.afterComplete = [](ID3D12CommandQueue*) { failAllocationAfter = 0; };
+    }
+    else
+    {
+        // Fail the actual first child's QueueTimeline allocation after Execute.
+        auto observe = f.state->reuse.producer.beforeComplete;
+        f.state->reuse.producer.beforeComplete = [observe](ID3D12CommandQueue* queue)
+        {
+            observe(queue);
+            if (queue)
+                failAllocationAfter = 0;
+        };
+    }
+    const bool completed = submission.CompleteNoThrow(f.queue.Get());
+    failAllocationAfter = -1;
+    const bool balanced = f.state->pendingSubmissions == 0;
+    const bool consumed = !submission;
+    const bool order = collectorFailure ? f.CallsAre({ 1, 2, 3, 4 }) : f.CallsAre({ 1, -2, -3, -4 });
+    f.queue->Complete();
+    f.Collect();
+    bool retention;
+    if (collectorFailure)
+        retention = !f.state->collectingEnlargers && f.owner.ReadyToDestroy() &&
+                    std::all_of(f.released.begin(), f.released.end(), [](bool released) { return released; });
+    else
+        retention = !f.owner.ReadyToDestroy() && !f.state->reuse.producer.Idle() && !f.state->captureFrames.Idle() &&
+                    !f.state->nr.models[0].Idle() && !f.state->lifetime.Idle() &&
+                    std::none_of(f.released.begin(), f.released.end(), [](bool released) { return released; });
+    const bool ok = unlockedBefore && !completed && balanced && consumed && order && f.pinsHeld && f.lockHeld &&
+                    f.ownerRetained && retention && f.OtherThreadCanLock();
+    std::printf("%s completion exception: owner=%u calls=%u pins=%u lock=%u retained=%u order=%u: %s\n",
+                collectorFailure ? "collector" : "child", f.state->pendingSubmissions, f.callCount, f.pinsHeld,
+                f.lockHeld, retention, order, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool CompletionSuccessAndAbandonmentRetainSemantics(bool abandon)
+{
+    SubmissionCompletionFixture f;
+    {
+        auto submission = f.Begin();
+        if (!abandon && !submission.CompleteNoThrow(f.queue.Get()))
+            return false;
+    }
+    f.queue->Complete();
+    f.Collect();
+    const bool retention = abandon ? !f.owner.ReadyToDestroy() : f.owner.ReadyToDestroy();
+    const bool released =
+        std::all_of(f.released.begin(), f.released.end(), [abandon](bool value) { return value == !abandon; });
+    const bool order = abandon ? f.CallsAre({ -1, -2, -3, -4 }) : f.CallsAre({ 1, 2, 3, 4 });
+    const bool ok = f.state->pendingSubmissions == 0 && order && f.pinsHeld && f.lockHeld && f.ownerRetained &&
+                    retention && released && f.OtherThreadCanLock();
+    std::printf("ordinary NR %s preserves child-before-parent cleanup and owner lifetime: %s\n",
+                abandon ? "abandonment" : "success", ok ? "PASS" : "FAIL");
+    return ok;
+}
 
 struct LateFixture
 {
@@ -353,6 +592,7 @@ struct LateFixture
         second.Attach(new CpuQueue(device.Get()));
         commands.Attach(new CpuCommands);
         state.late.slots[0].fence.Attach(new CpuFence);
+        state.late.slots[0].frame.SourceSequence = ++state.sourceSequence;
         state.late.Arm(state.late.slots[0], commands.Get());
     }
     DlssNr::GpuSubmission Begin()
@@ -376,6 +616,101 @@ bool LateCopyRetainsCompletedReplayableProducer()
     std::printf("late copy retains completed replayable producer until reset: %s\n",
                 retained && released ? "PASS" : "FAIL");
     return retained && released;
+}
+
+bool CompositionImageSurvivesCancelAndReleasesOnDrainedResize()
+{
+    LateFixture f;
+    ComPtr<CpuReadback> image;
+    image.Attach(new CpuReadback(8));
+    auto& slot = f.state.late.slots[0];
+    f.state.RecordCompositionImage(slot, image.Get());
+    const bool recorded = image->references == 2;
+    f.Begin().Complete(f.first.Get());
+    f.state.late.Cancel();
+    const bool retained = image->references == 2;
+    f.first->Complete();
+    f.Reset();
+    const bool drained = f.state.WaitForFinishedPicture();
+    const bool released = image->references == 1;
+    std::printf("%s composition image retained across cancel and released before drained resize\n",
+                recorded && retained && drained && released ? "PASS" : "FAIL");
+    return recorded && retained && drained && released;
+}
+
+bool MinimizeRestoreRejectsForeignAndStalePresentation()
+{
+    LateFixture f;
+    auto* app = reinterpret_cast<IDXGISwapChain*>(1);
+    auto* foreign = reinterpret_cast<IDXGISwapChain*>(2);
+    auto& late = f.state.late;
+    auto& slot = late.slots[0];
+    const bool first = late.Presentation(app, false) && slot.pending;
+    late.heldValid = true;
+    slot.responseValid = slot.cleanSceneValid = true;
+    const bool foreignUntouched = !late.Presentation(foreign, true) && slot.pending && late.heldValid &&
+                                  slot.responseValid && !late.presentationPaused;
+    ComPtr<CpuReadback> image;
+    image.Attach(new CpuReadback(8));
+    f.state.RecordCompositionImage(slot, image.Get());
+    f.Begin().Complete(f.first.Get());
+    const auto done = slot.done;
+    const bool paused = !late.Presentation(app, true) && late.presentationPaused && !slot.pending && !late.heldValid &&
+                        !slot.responseValid && !slot.cleanSceneValid && f.state.nr.reset &&
+                        slot.appPicture.Get() == image.Get() && slot.done == done && !f.Finished();
+    f.first->Complete();
+    f.Reset();
+    late.Arm(slot, f.commands.Get()); // Evaluate may keep producing captures while minimized.
+    f.Begin().Complete(f.first.Get());
+    const bool restored = !late.Presentation(app, false) && !late.presentationPaused && !slot.pending;
+    const bool freshBoundary = late.Presentation(app, false);
+    std::printf("%s exact owner pause invalidates held/response/history and skips stale restored input\n",
+                first && foreignUntouched && paused && restored && freshBoundary ? "PASS" : "FAIL");
+    f.first->Complete();
+    f.Reset();
+    return first && foreignUntouched && paused && restored && freshBoundary;
+}
+
+bool CompositionImageSurvivesQuarantinedClose()
+{
+    LateFixture f;
+    f.Begin().Complete(f.first.Get());
+    f.first->Complete();
+    f.Reset();
+    ComPtr<CpuReadback> image;
+    image.Attach(new CpuReadback(8));
+    auto& slot = f.state.late.slots[0];
+    f.state.RecordCompositionImage(slot, image.Get());
+    f.commands->failClose = true;
+    const bool closed = f.state.CloseComposition(f.commands.Get(), slot);
+    f.state.late.Cancel();
+    const bool drained = f.state.WaitForFinishedPicture();
+    const bool kept = slot.appPicture.Get() == image.Get() && image->references == 2;
+    std::printf("%s failed composition close retains supplied image and refuses resize\n",
+                !closed && !drained && kept ? "PASS" : "FAIL");
+    return !closed && !drained && kept;
+}
+
+bool RemovedOrFailedCompositionRetainsImage(bool removed)
+{
+    LateFixture f;
+    f.Begin().Complete(f.first.Get());
+    f.first->Complete();
+    f.Reset();
+    ComPtr<CpuReadback> image;
+    image.Attach(new CpuReadback(8));
+    auto& slot = f.state.late.slots[0];
+    f.state.RecordCompositionImage(slot, image.Get());
+    if (removed)
+        static_cast<CpuFence*>(slot.fence.Get())->completed = UINT64_MAX;
+    else
+        slot.quarantined = true; // Failed Signal has no promised completion value.
+    f.state.late.Cancel();
+    const bool kept = !f.state.WaitForFinishedPicture() && slot.appPicture.Get() == image.Get() &&
+                      f.state.late.SelectAcquire() != &slot && image->references == 2;
+    std::printf("%s composition image retained on %s completion\n", kept ? "PASS" : "FAIL",
+                removed ? "removed-device" : "quarantined/failed-signal");
+    return kept;
 }
 
 bool CancelledLateCopyWaitsForReplayOnEveryQueue()
@@ -449,6 +784,21 @@ bool LateCompositionSkipsReplayableInput(bool held)
     const bool ready = f.state.SelectComposition(f.first.Get()) == &f.state.late.slots[0];
     std::printf("late composition holds replayable input (held=%d): %s\n", held, blocked && ready ? "PASS" : "FAIL");
     return blocked && ready;
+}
+
+bool LateCompositionRequiresKnownCurrentSource()
+{
+    LateFixture f;
+    f.Begin().Complete(f.first.Get());
+    f.first->Complete();
+    f.Reset();
+    const bool current = f.state.sourceSequence == 1 && f.state.late.slots[0].frame.SourceSequence == 1 &&
+                         f.state.SelectComposition(f.first.Get()) == &f.state.late.slots[0];
+    ++f.state.sourceSequence; // A newer observed evaluation failed before any new Arm.
+    const bool stale = f.state.SelectComposition(f.first.Get()) == nullptr && f.state.late.serial == 1;
+    std::printf("late composition admits known current source and rejects failed newer source: %s\n",
+                current && stale ? "PASS" : "FAIL");
+    return current && stale;
 }
 
 bool LateDrainCannotUseFirstFenceToCompleteReplay()
@@ -913,8 +1263,185 @@ bool CreationPreparationAllocationFailuresQuarantineEveryGeneration()
     return ok;
 }
 
+bool ModelNotificationsVisitUsedPrefix(unsigned used)
+{
+    ComPtr<CpuCommands> commands;
+    commands.Attach(new CpuCommands);
+    DlssNr_Dx12::State state;
+    state.nr.modelSlotsUsed = used; // Models are prepared in the separate production preparation fixture.
+    ID3D12CommandList* lists[] { commands.Get() };
+    state.BeginFinishedPictureSubmission(1, lists);
+    state.FinishedPictureResetCommandList(commands.Get());
+    state.QuarantineFinishedPictureSubmission(1, lists);
+    bool ok = true;
+    for (unsigned slot = 0; slot < state.nr.models.size(); ++slot)
+    {
+        const auto& model = state.nr.models[slot];
+        const unsigned expected = slot < used ? 1u : 0u;
+        ok &= model.begins == expected && model.resets == expected && model.quarantines == expected;
+    }
+    std::printf("production notifications visit used prefix %u: %s\n", used, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool RetiredModelReceivesReplayAndQuarantine(bool quarantine)
+{
+    ComPtr<CpuDevice> device;
+    device.Attach(new CpuDevice);
+    ComPtr<CpuQueue> first, second;
+    first.Attach(new CpuQueue(device.Get()));
+    second.Attach(new CpuQueue(device.Get()));
+    ComPtr<CpuCommands> commands;
+    commands.Attach(new CpuCommands);
+    DlssNr_Dx12::State state;
+    state.nr.modelSlotsUsed = 2;
+    auto& retired = state.nr.models[1];
+    retired.Record(commands.Get());
+    bool released = false;
+    retired.Retire([&] { released = true; });
+    retired.BeginGeneration(); // No current feature, but its old recording still needs notifications.
+    ID3D12CommandList* lists[] { commands.Get() };
+    state.BeginFinishedPictureSubmission(1, lists).Complete(first.Get());
+    first->Complete();
+    const bool replayable = !released;
+    if (quarantine)
+    {
+        state.QuarantineFinishedPictureSubmission(1, lists);
+        state.FinishedPictureResetCommandList(commands.Get());
+        commands.Reset();
+        retired.Collect();
+        const bool ok = replayable && !released;
+        std::printf("retired model recording stays quarantined after reset: %s\n", ok ? "PASS" : "FAIL");
+        return ok;
+    }
+    auto replayA = state.BeginFinishedPictureSubmission(1, lists);
+    auto replayB = state.BeginFinishedPictureSubmission(1, lists);
+    state.FinishedPictureResetCommandList(commands.Get());
+    retired.Collect();
+    const bool pending = !released;
+    replayB.Complete(second.Get());
+    second->Complete();
+    retired.Collect();
+    const bool otherPending = !released;
+    replayA.Complete(first.Get());
+    retired.Collect();
+    const bool unfinished = !released;
+    first->Complete();
+    retired.Collect();
+    const bool ok = replayable && pending && otherPending && unfinished && released;
+    std::printf("retired model survives reset-racing replay on both queues: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main()
 {
+#ifdef NR_SLOT_BENCHMARK_ITERATIONS
+    // The complete production State methods and actual GpuLifetime locks execute; only COM is a CPU boundary.
+    ComPtr<CpuCommands> commands;
+    commands.Attach(new CpuCommands);
+    ID3D12CommandList* lists[] { commands.Get() };
+    for (unsigned used : { 1u, 2u, 30u })
+    {
+        DlssNr_Dx12::State state;
+        state.nr.modelSlotsUsed = used;
+        for (unsigned repeat = 0; repeat < 3; ++repeat)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            for (unsigned iteration = 0; iteration < NR_SLOT_BENCHMARK_ITERATIONS; ++iteration)
+            {
+                state.BeginFinishedPictureSubmission(1, lists);
+                state.FinishedPictureResetCommandList(commands.Get());
+                state.QuarantineFinishedPictureSubmission(1, lists);
+            }
+            const double ns =
+                std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+            std::printf("used=%u repeat=%u combined_notification_ns=%.1f iterations=%u\n", used, repeat,
+                        ns / NR_SLOT_BENCHMARK_ITERATIONS, NR_SLOT_BENCHMARK_ITERATIONS);
+        }
+    }
+    return 0;
+#else
+    unsigned completionFailures = 0;
+    for (bool collector : { false, true })
+        if (!CompletionFailureBalancesOwnerAndDrainsChildren(collector))
+            ++completionFailures;
+    for (bool abandon : { false, true })
+        if (!CompletionSuccessAndAbandonmentRetainSemantics(abandon))
+            ++completionFailures;
+    if (completionFailures)
+        return 1;
+    {
+        LateFixture f;
+        auto& slot = f.state.late.slots[0];
+        f.state.late.Arm(slot, f.commands.Get());
+        ID3D12CommandList* lists[] { f.commands.Get() };
+        f.state.BeginFinishedPictureSubmission(1, lists, f.first.Get()).Complete(f.first.Get());
+        if (!f.state.late.ReadyForHandoff(slot, f.first.Get()) || f.state.late.Finished(slot))
+            return 1;
+        slot.consumerQueue = f.first;
+        slot.consumerReady = slot.done = slot.ready + 1;
+        // Represents a successful owned late submission and Signal, not the initial copy marker.
+        f.first->Signal(slot.fence.Get(), slot.consumerReady);
+        auto replay = f.state.BeginFinishedPictureSubmission(1, lists, f.second.Get());
+        if (f.second->waits.size() != 1 || f.second->waits[0].value != slot.consumerReady ||
+            f.state.late.ReadyForHandoff(slot, f.first.Get()))
+            return 1;
+        replay.Complete(f.second.Get());
+        if (f.state.late.ReadyForHandoff(slot, f.first.Get()))
+            return 1;
+        f.first->Complete();
+        f.second->Complete();
+        f.state.FinishedPictureResetCommandList(f.commands.Get());
+        if (!f.state.late.Finished(slot))
+            return 1;
+        std::puts("PASS future foreign replay waits on committed consumer before Execute; strict reuse retained");
+    }
+    {
+        LateFixture f;
+        auto& slot = f.state.late.slots[0];
+        f.state.late.Arm(slot, f.commands.Get());
+        ID3D12CommandList* lists[] { f.commands.Get() };
+        f.state.BeginFinishedPictureSubmission(1, lists, f.second.Get()).Complete(f.second.Get());
+        if (!f.second->waits.empty() || f.state.late.ReadyForHandoff(slot, f.first.Get()))
+            return 1;
+        slot.consumerReady = slot.done = slot.ready + 1;
+        slot.consumerQueue = f.first;
+        f.second->failWait = true;
+        f.state.PrepareFinishedPictureReplay(f.second.Get(), 1, lists);
+        if (!slot.quarantined || slot.pending || f.state.late.ReadyForHandoff(slot, f.second.Get()))
+            return 1;
+        std::puts("PASS initial capture has no consumer Wait; foreign past and failed dependencies rejected");
+    }
+    {
+        LateFixture f;
+        auto& slot = f.state.late.slots[0];
+        f.state.late.Arm(slot, f.commands.Get());
+        ID3D12CommandList* lists[] { f.commands.Get() };
+        f.state.BeginFinishedPictureSubmission(1, lists, f.first.Get()).Complete(f.first.Get());
+        slot.consumerReady = slot.done = slot.ready + 1;
+        slot.consumerQueue = f.first;
+        f.second->waits.reserve(1);
+        failAllocationAfter = 0;
+        try
+        {
+            auto token = f.state.BeginFinishedPictureSubmission(1, lists, f.second.Get());
+        }
+        catch (const std::bad_alloc&)
+        {
+        }
+        failAllocationAfter = -1;
+        if (f.second->waits.size() != 1 || f.second->waits[0].value != slot.consumerReady)
+            return 1;
+        std::puts("PASS consumer dependency precedes failing submission allocation");
+    }
+    unsigned slotFailures = 0;
+    for (unsigned used : { 0u, 1u, 2u, 30u })
+        if (!ModelNotificationsVisitUsedPrefix(used))
+            ++slotFailures;
+    if (!RetiredModelReceivesReplayAndQuarantine(false) || !RetiredModelReceivesReplayAndQuarantine(true))
+        ++slotFailures;
+    if (slotFailures)
+        return 1;
     if (!PreparationAllocationFailureRetainsRecording())
         return 1;
     if (!FailedOwnerPreparationQuarantinesUnvisitedChildren())
@@ -984,6 +1511,16 @@ int main()
         ++failures;
     if (!LateCopyRetainsCompletedReplayableProducer())
         ++failures;
+    if (!CompositionImageSurvivesCancelAndReleasesOnDrainedResize())
+        ++failures;
+    if (!MinimizeRestoreRejectsForeignAndStalePresentation())
+        ++failures;
+    if (!CompositionImageSurvivesQuarantinedClose())
+        ++failures;
+    if (!RemovedOrFailedCompositionRetainsImage(false))
+        ++failures;
+    if (!RemovedOrFailedCompositionRetainsImage(true))
+        ++failures;
     if (!CancelledLateCopyWaitsForReplayOnEveryQueue())
         ++failures;
     for (unsigned failure = 0; failure < 3; ++failure)
@@ -994,6 +1531,8 @@ int main()
     if (!LateCompositionSkipsReplayableInput(false))
         ++failures;
     if (!LateCompositionSkipsReplayableInput(true))
+        ++failures;
+    if (!LateCompositionRequiresKnownCurrentSource())
         ++failures;
     if (!LateDrainCannotUseFirstFenceToCompleteReplay())
         ++failures;
@@ -1010,4 +1549,5 @@ int main()
     if (!FailedLateCloseIsNotDiscarded())
         ++failures;
     return failures ? 1 : 0;
+#endif
 }

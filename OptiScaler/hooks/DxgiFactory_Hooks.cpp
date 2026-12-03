@@ -1,5 +1,9 @@
 ﻿#include "pch.h"
 #include "DxgiFactory_Hooks.h"
+#include <mutex>
+#include <tuple>
+#include <type_traits>
+#include <wrl/client.h>
 #include "DxgiSwapchainSizing.h"
 
 #include "D3D11_Hooks.h"
@@ -253,176 +257,140 @@ static bool PrepareDx12InteropDesc1(DXGI_SWAP_CHAIN_DESC1& desc, bool tearingSup
     return true;
 }
 
+// Both installers share one linked Detours instance. Only transaction/publication work holds this leaf lock.
+static std::mutex factoryInstallMutex;
+
 void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory)
 {
-    if (pFactory == nullptr || o_EnumAdapters != nullptr)
+    if (pFactory == nullptr)
         return;
 
-    LOG_FUNC();
-
+    // COM/proxy calls can reenter hooks or the loader. Discover and retain interfaces before the leaf install lock.
     IDXGIFactory* real = nullptr;
     if (!Util::CheckForRealObject(__FUNCTION__, pFactory, (IUnknown**) &real))
         real = pFactory;
+    Microsoft::WRL::ComPtr<IDXGIFactory> base(real);
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory1;
+    Microsoft::WRL::ComPtr<IDXGIFactory2> factory2;
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory4;
+    Microsoft::WRL::ComPtr<IDXGIFactory6> factory6;
+    real->QueryInterface(IID_PPV_ARGS(factory1.GetAddressOf()));
+    real->QueryInterface(IID_PPV_ARGS(factory2.GetAddressOf()));
+    real->QueryInterface(IID_PPV_ARGS(factory4.GetAddressOf()));
+    real->QueryInterface(IID_PPV_ARGS(factory6.GetAddressOf()));
+    auto** vtable = *reinterpret_cast<void***>(real);
+    auto** vtable1 = factory1 ? *reinterpret_cast<void***>(factory1.Get()) : nullptr;
+    auto** vtable2 = factory2 ? *reinterpret_cast<void***>(factory2.Get()) : nullptr;
+    auto** vtable4 = factory4 ? *reinterpret_cast<void***>(factory4.Get()) : nullptr;
+    auto** vtable6 = factory6 ? *reinterpret_cast<void***>(factory6.Get()) : nullptr;
 
-    void** pFactoryVTable = *reinterpret_cast<void***>(real);
-
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-
-    if (o_EnumAdapters == nullptr)
+    LONG result = NO_ERROR;
     {
-        o_EnumAdapters = (PFN_EnumAdapters) pFactoryVTable[7];
-
+        std::lock_guard lock(factoryInstallMutex);
         if (o_EnumAdapters != nullptr)
-            DetourAttach(&(PVOID&) o_EnumAdapters, DxgiFactoryHooks::EnumAdapters);
-    }
-
-    if (o_CreateSwapChain == nullptr)
-    {
-        o_CreateSwapChain = (PFN_CreateSwapChain) pFactoryVTable[10];
-
-        if (o_CreateSwapChain != nullptr)
-            DetourAttach(&(PVOID&) o_CreateSwapChain, DxgiFactoryHooks::CreateSwapChain);
-    }
-
-    IDXGIFactory1* factory1 = nullptr;
-    if (pFactory->QueryInterface(IID_PPV_ARGS(&factory1)) == S_OK)
-    {
-        factory1->Release();
-
-        if (o_EnumAdapters1 == nullptr)
+            return;
+        result = DetourTransactionBegin();
+        if (result != NO_ERROR)
         {
-            o_EnumAdapters1 = (PFN_EnumAdapters1) pFactoryVTable[12];
-
-            if (o_EnumAdapters1 != nullptr)
-                DetourAttach(&(PVOID&) o_EnumAdapters1, DxgiFactoryHooks::EnumAdapters1);
+            // Linked Detours4.0.1 acquires ownership before its protection step. Busy/nested Begin owns nothing.
+            if (result != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+        }
+        else
+        {
+            const auto before = std::tuple(o_EnumAdapters, o_CreateSwapChain, o_EnumAdapters1, o_CreateSwapChainForHwnd,
+                                           o_CreateSwapChainForCoreWindow, o_CreateSwapChainForComposition,
+                                           o_EnumAdapterByLuid, o_EnumAdapterByGpuPreference);
+            result = DetourUpdateThread(GetCurrentThread());
+            auto attach = [&](auto& original, void* address, auto hook)
+            {
+                if (result != NO_ERROR || original != nullptr || address == nullptr)
+                    return;
+                original = reinterpret_cast<std::remove_reference_t<decltype(original)>>(address);
+                result = DetourAttach(reinterpret_cast<PVOID*>(&original), reinterpret_cast<PVOID>(hook));
+            };
+            attach(o_EnumAdapters, vtable[7], EnumAdapters);
+            attach(o_CreateSwapChain, vtable[10], CreateSwapChain);
+            if (vtable1)
+                attach(o_EnumAdapters1, vtable1[12], EnumAdapters1);
+            if (vtable2)
+            {
+                attach(o_CreateSwapChainForHwnd, vtable2[15], CreateSwapChainForHwnd);
+                attach(o_CreateSwapChainForCoreWindow, vtable2[16], CreateSwapChainForCoreWindow);
+                attach(o_CreateSwapChainForComposition, vtable2[24], CreateSwapChainForComposition);
+            }
+            if (vtable4)
+                attach(o_EnumAdapterByLuid, vtable4[26], EnumAdapterByLuid);
+            if (vtable6)
+                attach(o_EnumAdapterByGpuPreference, vtable6[29], EnumAdapterByGpuPreference);
+            if (result == NO_ERROR)
+                result = DetourTransactionCommit();
+            else
+                DetourTransactionAbort();
+            if (result != NO_ERROR)
+                std::tie(o_EnumAdapters, o_CreateSwapChain, o_EnumAdapters1, o_CreateSwapChainForHwnd,
+                         o_CreateSwapChainForCoreWindow, o_CreateSwapChainForComposition, o_EnumAdapterByLuid,
+                         o_EnumAdapterByGpuPreference) = before;
         }
     }
-
-    IDXGIFactory2* factory2 = nullptr;
-    if (pFactory->QueryInterface(IID_PPV_ARGS(&factory2)) == S_OK)
-    {
-        void** factory2VTable = *reinterpret_cast<void***>(factory2);
-        factory2->Release();
-
-        if (o_CreateSwapChainForHwnd == nullptr)
-        {
-            o_CreateSwapChainForHwnd = (PFN_CreateSwapChainForHwnd) pFactoryVTable[15];
-
-            if (o_CreateSwapChainForHwnd != nullptr)
-                DetourAttach(&(PVOID&) o_CreateSwapChainForHwnd, DxgiFactoryHooks::CreateSwapChainForHwnd);
-        }
-
-        if (o_CreateSwapChainForCoreWindow == nullptr)
-        {
-            o_CreateSwapChainForCoreWindow = (PFN_CreateSwapChainForCoreWindow) pFactoryVTable[16];
-
-            if (o_CreateSwapChainForCoreWindow != nullptr)
-                DetourAttach(&(PVOID&) o_CreateSwapChainForCoreWindow, DxgiFactoryHooks::CreateSwapChainForCoreWindow);
-        }
-
-        if (o_CreateSwapChainForComposition == nullptr)
-        {
-            o_CreateSwapChainForComposition = (PFN_CreateSwapChainForComposition) factory2VTable[24];
-            if (o_CreateSwapChainForComposition != nullptr)
-                DetourAttach(&(PVOID&) o_CreateSwapChainForComposition,
-                             DxgiFactoryHooks::CreateSwapChainForComposition);
-        }
-    }
-
-    IDXGIFactory4* factory4 = nullptr;
-    if (pFactory->QueryInterface(IID_PPV_ARGS(&factory4)) == S_OK)
-    {
-        factory4->Release();
-
-        if (o_EnumAdapterByLuid == nullptr)
-        {
-            o_EnumAdapterByLuid = (PFN_EnumAdapterByLuid) pFactoryVTable[26];
-
-            if (o_EnumAdapterByLuid != nullptr)
-                DetourAttach(&(PVOID&) o_EnumAdapterByLuid, DxgiFactoryHooks::EnumAdapterByLuid);
-        }
-    }
-
-    IDXGIFactory6* factory6 = nullptr;
-    if (pFactory->QueryInterface(IID_PPV_ARGS(&factory6)) == S_OK)
-    {
-        factory6->Release();
-
-        if (o_EnumAdapterByGpuPreference == nullptr)
-        {
-            o_EnumAdapterByGpuPreference = (PFN_EnumAdapterByGpuPreference) pFactoryVTable[29];
-
-            if (o_EnumAdapterByGpuPreference != nullptr)
-                DetourAttach(&(PVOID&) o_EnumAdapterByGpuPreference, DxgiFactoryHooks::EnumAdapterByGpuPreference);
-        }
-    }
-
-    auto detourResult = DetourTransactionCommit();
-    if (detourResult != NO_ERROR)
-    {
-        LOG_ERROR("Failed to hook IDXGIFactory: {:X}", detourResult);
-        o_EnumAdapters = nullptr;
-        o_CreateSwapChain = nullptr;
-        o_EnumAdapters1 = nullptr;
-        o_CreateSwapChainForHwnd = nullptr;
-        o_CreateSwapChainForCoreWindow = nullptr;
-        o_CreateSwapChainForComposition = nullptr;
-        o_EnumAdapterByLuid = nullptr;
-        o_EnumAdapterByGpuPreference = nullptr;
-    }
+    // Interface leases are released after the install lock, and diagnostics never run under it.
+    if (result != NO_ERROR)
+        LOG_ERROR("Failed to hook IDXGIFactory: {:X}", result);
 }
 
 void DxgiFactoryHooks::HookToDLSSGFactory(IDXGIFactory* pFactory)
 {
-    if (pFactory == nullptr || o_DLSSGCreateSwapChain != nullptr)
+    if (!pFactory)
         return;
-
     IDXGIFactory* real = nullptr;
-    if (!Util::CheckForRealObject(__FUNCTION__, pFactory, (IUnknown**) &real))
+    if (!Util::CheckForRealObject(__FUNCTION__, pFactory, reinterpret_cast<IUnknown**>(&real)))
         return;
-
-    real->Release();
-
-    LOG_FUNC();
-
-    void** pFactoryVTable = *reinterpret_cast<void***>(pFactory);
-
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-
-    if (o_DLSSGCreateSwapChain == nullptr)
+    // CheckForRealObject returns a borrowed pointer, not a new reference. Hook the proxy, retaining only owned leases.
+    Microsoft::WRL::ComPtr<IDXGIFactory> base(pFactory);
+    Microsoft::WRL::ComPtr<IDXGIFactory2> factory2;
+    pFactory->QueryInterface(IID_PPV_ARGS(factory2.GetAddressOf()));
+    auto** vtable = *reinterpret_cast<void***>(pFactory);
+    auto** vtable2 = factory2 ? *reinterpret_cast<void***>(factory2.Get()) : nullptr;
+    LONG result = NO_ERROR;
     {
-        o_DLSSGCreateSwapChain = (PFN_CreateSwapChain) pFactoryVTable[10];
-
-        if (o_DLSSGCreateSwapChain != nullptr)
-            DetourAttach(&(PVOID&) o_DLSSGCreateSwapChain, DxgiFactoryHooks::DLSSGCreateSwapChain);
-    }
-
-    IDXGIFactory2* factory2 = nullptr;
-    if (pFactory->QueryInterface(IID_PPV_ARGS(&factory2)) == S_OK)
-    {
-        factory2->Release();
-
-        if (o_DLSSGCreateSwapChainForHwnd == nullptr)
+        std::lock_guard lock(factoryInstallMutex);
+        if (o_DLSSGCreateSwapChain)
+            return;
+        result = DetourTransactionBegin();
+        if (result != NO_ERROR)
         {
-            o_DLSSGCreateSwapChainForHwnd = (PFN_CreateSwapChainForHwnd) pFactoryVTable[15];
-
-            if (o_DLSSGCreateSwapChainForHwnd != nullptr)
-                DetourAttach(&(PVOID&) o_DLSSGCreateSwapChainForHwnd, DxgiFactoryHooks::DLSSGCreateSwapChainForHwnd);
+            if (result != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
         }
-
-        if (o_DLSSGCreateSwapChainForCoreWindow == nullptr)
+        else
         {
-            o_DLSSGCreateSwapChainForCoreWindow = (PFN_CreateSwapChainForCoreWindow) pFactoryVTable[16];
-
-            if (o_DLSSGCreateSwapChainForCoreWindow != nullptr)
-                DetourAttach(&(PVOID&) o_DLSSGCreateSwapChainForCoreWindow,
-                             DxgiFactoryHooks::DLSSGCreateSwapChainForCoreWindow);
+            const auto before =
+                std::tuple(o_DLSSGCreateSwapChain, o_DLSSGCreateSwapChainForHwnd, o_DLSSGCreateSwapChainForCoreWindow);
+            result = DetourUpdateThread(GetCurrentThread());
+            auto attach = [&](auto& original, void* address, auto hook)
+            {
+                if (result != NO_ERROR || original || !address)
+                    return;
+                original = reinterpret_cast<std::remove_reference_t<decltype(original)>>(address);
+                result = DetourAttach(reinterpret_cast<PVOID*>(&original), reinterpret_cast<PVOID>(hook));
+            };
+            attach(o_DLSSGCreateSwapChain, vtable[10], DLSSGCreateSwapChain);
+            if (vtable2)
+            {
+                attach(o_DLSSGCreateSwapChainForHwnd, vtable2[15], DLSSGCreateSwapChainForHwnd);
+                attach(o_DLSSGCreateSwapChainForCoreWindow, vtable2[16], DLSSGCreateSwapChainForCoreWindow);
+            }
+            if (result == NO_ERROR)
+                result = DetourTransactionCommit();
+            else
+                DetourTransactionAbort();
+            if (result != NO_ERROR)
+                std::tie(o_DLSSGCreateSwapChain, o_DLSSGCreateSwapChainForHwnd, o_DLSSGCreateSwapChainForCoreWindow) =
+                    before;
         }
     }
-
-    DetourTransactionCommit();
+    if (result != NO_ERROR)
+        LOG_ERROR("Failed to hook DLSSG factory: {:X}", result);
 }
 
 HRESULT DxgiFactoryHooks::CreateSwapChain(IDXGIFactory* realFactory, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc,
@@ -576,7 +544,7 @@ HRESULT DxgiFactoryHooks::CreateSwapChain(IDXGIFactory* realFactory, IUnknown* p
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
+        WrappedIDXGISwapChain4::PublishFactoryPresentQueue((ID3D12CommandQueue*) real);
 
         if (State::Instance().currentD3D12Device != nullptr)
         {
@@ -672,7 +640,7 @@ HRESULT DxgiFactoryHooks::CreateSwapChain(IDXGIFactory* realFactory, IUnknown* p
                         State::Instance().currentRealSwapchain = realDx11SwapChain;
                         State::Instance().currentD3D11Device = device;
                         State::Instance().currentD3D12Device = WithDx12::GetD3D12Device();
-                        State::Instance().currentCommandQueue = WithDx12::GetD3D12CommandQueue();
+                        WrappedIDXGISwapChain4::PublishFactoryPresentQueue(WithDx12::GetD3D12CommandQueue());
                         State::Instance().swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
 
                         if (!fgSwapChainIsRealFG)
@@ -960,12 +928,16 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
 #endif
 
     // Check for SL proxy, get real queue
+    const bool deferQueuePublication = State::Instance().externalFrameGeneration;
+    ComPtr<ID3D12CommandQueue> externalQueueCapture;
     ID3D12CommandQueue* cq = nullptr;
     IUnknown* real = nullptr;
     HRESULT FGSCResult = E_NOTIMPL;
 
     if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
     {
+        if (deferQueuePublication)
+            externalQueueCapture.Attach(cq);
         if (State::Instance().currentD3D12Device == nullptr)
         {
             ID3D12Device* device = nullptr;
@@ -988,12 +960,16 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
-
-        if (State::Instance().currentD3D12Device != nullptr)
+        // Internal FG can need the legacy publication during its own swapchain creation.
+        if (!deferQueuePublication)
         {
-            WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
-                                      D3D12_COMMAND_LIST_TYPE_DIRECT);
+            WrappedIDXGISwapChain4::PublishFactoryPresentQueue(static_cast<ID3D12CommandQueue*>(real));
+
+            if (State::Instance().currentD3D12Device != nullptr)
+            {
+                WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
+                                          D3D12_COMMAND_LIST_TYPE_DIRECT);
+            }
         }
 
         // Create FG SwapChain
@@ -1093,7 +1069,7 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
                         State::Instance().currentRealSwapchain = realDx11SwapChain1;
                         State::Instance().currentD3D11Device = device;
                         State::Instance().currentD3D12Device = WithDx12::GetD3D12Device();
-                        State::Instance().currentCommandQueue = WithDx12::GetD3D12CommandQueue();
+                        WrappedIDXGISwapChain4::PublishFactoryPresentQueue(WithDx12::GetD3D12CommandQueue());
                         State::Instance().swapchainInteropApi = SwapchainInteropApi::Dx11wDx12;
 
                         if (!fgSwapChainIsRealFG)
@@ -1179,8 +1155,8 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
 
             State::Instance().currentRealSwapchain = realSC;
 
-            IUnknown* readDevice = nullptr;
-            if (!Util::CheckForRealObject(__FUNCTION__, pDevice, (IUnknown**) &readDevice))
+            IUnknown* readDevice = externalQueueCapture.Get() != nullptr ? real : nullptr;
+            if (readDevice == nullptr && !Util::CheckForRealObject(__FUNCTION__, pDevice, &readDevice))
                 readDevice = pDevice;
 
             if (Util::GetProcessWindow() == hWnd)
@@ -1196,7 +1172,8 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
             WrappedIDXGISwapChain4* wrapped;
             if ((*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&wrapped)) != S_OK)
             {
-                *ppSwapChain = new WrappedIDXGISwapChain4(realSC, readDevice, hWnd, localDesc.Flags, false);
+                auto* adopted = new WrappedIDXGISwapChain4(realSC, readDevice, hWnd, localDesc.Flags, false);
+                *ppSwapChain = adopted;
 
                 LOG_DEBUG("Created new WrappedIDXGISwapChain4: {0:X}, pDevice: {1:X}", (uintptr_t) *ppSwapChain,
                           (uintptr_t) pDevice);
@@ -1205,6 +1182,10 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
                     State::Instance().currentSwapchain = *ppSwapChain;
 
                 State::Instance().currentWrappedSwapchain = *ppSwapChain;
+
+                // Use the same queue identity the successful wrapper holds alive.
+                if (externalQueueCapture.Get() != nullptr)
+                    WrappedIDXGISwapChain4::PublishFactoryPresentQueue(static_cast<ID3D12CommandQueue*>(real), adopted);
             }
             else
             {
@@ -1285,7 +1266,7 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForCoreWindow(IDXGIFactory2* realFactor
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
+        WrappedIDXGISwapChain4::PublishFactoryPresentQueue((ID3D12CommandQueue*) real);
 
         if (State::Instance().currentD3D12Device != nullptr)
             WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
@@ -1542,7 +1523,7 @@ HRESULT DxgiFactoryHooks::DLSSGCreateSwapChain(IDXGIFactory* realFactory, IUnkno
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
+        WrappedIDXGISwapChain4::PublishFactoryPresentQueue((ID3D12CommandQueue*) real);
 
         if (State::Instance().currentD3D12Device != nullptr)
             WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
@@ -1867,7 +1848,7 @@ HRESULT DxgiFactoryHooks::DLSSGCreateSwapChainForHwnd(IDXGIFactory2* realFactory
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
+        WrappedIDXGISwapChain4::PublishFactoryPresentQueue((ID3D12CommandQueue*) real);
 
         if (State::Instance().currentD3D12Device != nullptr)
             WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,
@@ -2068,7 +2049,7 @@ HRESULT DxgiFactoryHooks::DLSSGCreateSwapChainForCoreWindow(IDXGIFactory2* realF
         if (!Util::CheckForRealObject(__FUNCTION__, cq, &real))
             real = cq;
 
-        State::Instance().currentCommandQueue = (ID3D12CommandQueue*) real;
+        WrappedIDXGISwapChain4::PublishFactoryPresentQueue((ID3D12CommandQueue*) real);
 
         if (State::Instance().currentD3D12Device != nullptr)
             WithDx12::SetD3D12Objects(State::Instance().currentD3D12Device, State::Instance().currentCommandQueue,

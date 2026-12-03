@@ -41,7 +41,9 @@ void NVSDK_CONV Callback(const char* message, NVSDK_NGX_Logging_Level level, NVS
         forwarding = false;
     }
 }
-std::string Sha256(const std::filesystem::path& path)
+} // namespace
+
+std::string Sha256File(const std::filesystem::path& path)
 {
     std::ifstream file(path, std::ios::binary);
     if (!file)
@@ -73,6 +75,8 @@ std::string Sha256(const std::filesystem::path& path)
         result += std::format("{:02X}", byte);
     return result;
 }
+namespace
+{
 void FileReport(const std::filesystem::path& path, const char* kind, bool hashFile)
 {
     std::error_code error;
@@ -100,7 +104,7 @@ void FileReport(const std::filesystem::path& path, const char* kind, bool hashFi
         auto key = Util::ToLower(path.lexically_normal().wstring());
         auto found = cache.find(key);
         if (found == cache.end() || found->second.size != size || found->second.modified != modified)
-            found = cache.insert_or_assign(key, CachedHash { size, modified, Sha256(path) }).first;
+            found = cache.insert_or_assign(key, CachedHash { size, modified, Sha256File(path) }).first;
         digest = found->second.hash;
     }
     version_t version {};

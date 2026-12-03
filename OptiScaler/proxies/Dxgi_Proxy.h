@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "SysUtils.h"
 
@@ -89,17 +89,30 @@ class DxgiProxy
     {
         auto addr = CreateDxgiFactory_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_CreateDxgiFactory = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _CreateDxgiFactory = addr;
         return addr;
     }
 
@@ -107,17 +120,30 @@ class DxgiProxy
     {
         auto addr = CreateDxgiFactory1_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_CreateDxgiFactory1 = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _CreateDxgiFactory1 = addr;
         return addr;
     }
 
@@ -125,17 +151,30 @@ class DxgiProxy
     {
         auto addr = CreateDxgiFactory2_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_CreateDxgiFactory2 = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _CreateDxgiFactory2 = addr;
         return addr;
     }
 
@@ -143,17 +182,30 @@ class DxgiProxy
     {
         auto addr = DeclareAdepterRemovalSupport_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_DeclareAdepterRemovalSupport = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _DeclareAdepterRemovalSupport = addr;
         return addr;
     }
 
@@ -161,17 +213,30 @@ class DxgiProxy
     {
         auto addr = GetDebugInterface_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_GetDebugInterface = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _GetDebugInterface = addr;
         return addr;
     }
 

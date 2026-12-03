@@ -1,17 +1,21 @@
 ﻿#include "pch.h"
+#include <dlssnr/DlssNr_OwnNr.h>
 #include "DlssNr_Dx12_State.h"
 
 auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12CommandQueue* queue,
-                                            DXGI_COLOR_SPACE_TYPE colorSpace, bool gameFrameHandoff) -> bool
+                                            DXGI_COLOR_SPACE_TYPE colorSpace, bool gameFrameHandoff, uint64_t dx11Frame)
+    -> bool
 {
-    if (!Config::Instance()->DlssNrFinishedPicture.value_or_default() ||
-        !Config::Instance()->DlssNrEnabled.value_or_default() || ::State::Instance().externalFrameGeneration ||
-        ::State::Instance().activeFgOutput == FGOutput::DLSSG)
+    if (!Config::Instance()->DlssNrFinishedPicture.value_or_default() || !DlssNr::OwnNrEnabled() ||
+        (!gameFrameHandoff &&
+         (::State::Instance().externalFrameGeneration || ::State::Instance().activeFgOutput == FGOutput::DLSSG)))
     {
         late.Cancel();
         return false;
     }
     LateContext::ComPtr<ID3D12Device> currentDevice;
+    if (late.faulted)
+        return false;
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&currentDevice))) || currentDevice != late.device)
         return false;
     ID3D12CommandQueue* realQueue = nullptr;
@@ -29,6 +33,7 @@ auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12Command
         return false;
     }
     LateContext::Slot* latest = nullptr;
+    const char* waiting = nullptr;
     const auto epoch = ::State::Instance().frameCount;
     const auto& cfg = *Config::Instance();
     const bool residualOnly =
@@ -37,18 +42,44 @@ auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12Command
             .deferred;
     for (auto& slot : late.slots)
     {
-        if (!slot.pending || !slot.submitted)
+        if (slot.dx11Bridge != (dx11Frame != 0) || (slot.dx11Bridge && slot.dx11Frame != dx11Frame))
             continue;
-        // A later replay could overwrite inputs while this separate composition reads them.
-        // Skip until the producer closes and completes, even on the same queue. Long-lived
-        // recordings can delay this optional route; the pre-SR route does not use these slots.
-        if (!late.Finished(slot))
+        // Captured serial alone misses a newer source that failed before Arm. Neither
+        // counter is a universal app-picture token, but old observed sources cannot be live input.
+        if (slot.serial != late.serial || !sourceSequence || slot.frame.SourceSequence != sourceSequence)
         {
-            late.Say("Waiting for producer command-list reset and completion; use pre-SR if this persists.");
+            if (slot.pending && slot.submitted)
+            {
+                slot.pending = false; // Retire presentation metadata, not protected textures/recordings.
+                late.reset = true;
+            }
+            // Unsubmitted captures retain DiscardUnsubmitted's unsignalled-fence bookkeeping.
+            continue;
+        }
+        if (!slot.pending)
+            continue;
+        if (slot.dx11Bridge)
+            slot.pending = false; // This ticket belongs to one real Present attempt.
+        if (!slot.submitted)
+        {
+            if (gameFrameHandoff)
+                slot.frame.OutputWidth = 0; // This app picture passed; a later signal cannot make it current.
+            continue;
+        }
+        const bool ready =
+            (gameFrameHandoff || slot.dx11Bridge)
+                ? (!slot.dx11Bridge || slot.producerQueue.Get() == realQueue) && late.ReadyForHandoff(slot, realQueue)
+                : late.Finished(slot);
+        if (gameFrameHandoff)
+            slot.pending = false; // Consume the boundary even on a skip; never apply this input to a later picture.
+        if (!ready)
+        {
+            waiting = "Waiting for producer command-list reset and completion; use pre-SR if this persists.";
             continue;
         }
         // Native FG's internal Present counter includes generated frames and is not an app-frame identity.
-        if (!gameFrameHandoff && (epoch < slot.frame.SubmissionEpoch || epoch - slot.frame.SubmissionEpoch > 1))
+        if (!gameFrameHandoff && !slot.dx11Bridge &&
+            (epoch < slot.frame.SubmissionEpoch || epoch - slot.frame.SubmissionEpoch > 1))
         {
             slot.pending = false;
             late.reset = true;
@@ -67,16 +98,22 @@ auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12Command
     if (!latest && residualOnly && Config::Instance()->DlssNrHoldFrame.value_or_default() && inputHold.active &&
         late.heldValid && late.heldGeneration == inputHold.generation && late.heldSlot &&
         late.heldSlot->serial == late.heldSlotSerial && !late.heldSlot->pending &&
+        late.heldSlot->dx11Bridge == (dx11Frame != 0) &&
+        (!dx11Frame || late.heldSlot->producerQueue.Get() == realQueue) &&
         late.heldSlot->frame.OutputWidth == desc.Width && late.heldSlot->frame.OutputHeight == desc.Height)
     {
         auto& held = *late.heldSlot;
         if (late.Finished(held))
             latest = &held;
         else
-            late.Say("Waiting for producer command-list reset and completion; use pre-SR if this persists.");
+            waiting = "Waiting for producer command-list reset and completion; use pre-SR if this persists.";
     }
     if (!latest)
+    {
+        late.reset = true;
+        late.Say(waiting ? waiting : "Waiting for a current completed source picture; game picture retained.");
         return false; // loading screen, another swapchain, or this real frame was already consumed
+    }
     auto& slot = *latest;
     const bool holdFinished =
         slot.residualOnly && Config::Instance()->DlssNrHoldFrame.value_or_default() && inputHold.active;
@@ -121,6 +158,7 @@ auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12Command
         return false;
     }
     auto* cmd = slot.commands.Get();
+    slot.appPicture = color; // D3D12 command lists do not retain their referenced resources.
     if (holdFinished)
     {
         const bool capture =
@@ -312,6 +350,7 @@ auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12Command
     }
     if (FAILED(cmd->Close()))
     {
+        late.faulted = true;
         late.heldFailed |= holdFinished;
         late.Say("Could not finish the picture. Restart the game to retry.");
         slot.pending = true; // quarantine the slot; do not reuse possibly recorded NR resources
@@ -324,10 +363,14 @@ auto DlssNr_Dx12::State::ApplyFinishedColor(ID3D12Resource* color, ID3D12Command
     slot.done = std::max(slot.done, slot.ready) + 1; // held replays also need a fresh completion value
     if (FAILED(queue->Signal(slot.fence.Get(), slot.done)))
     {
+        late.faulted = true;
+        slot.quarantined = true; // This completion value was not promised; never recycle or wait on it.
         late.heldFailed |= holdFinished;
         late.Say("The graphics queue stopped. Restart the game to retry.");
         return false;
     }
+    slot.consumerQueue = realQueue;
+    slot.consumerReady = slot.done;
     if (holdFinished)
     {
         late.heldFence = slot.fence;

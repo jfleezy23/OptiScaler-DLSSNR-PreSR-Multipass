@@ -92,7 +92,6 @@ class IFeature
     unsigned int _displayHeight = 0;
 
     long _frameCount = 0;
-    bool _featureFrozen = false;
     bool _moduleLoaded = false;
 
     std::optional<double> lastUpscalerTime {};
@@ -123,8 +122,6 @@ class IFeature
 
     virtual size_t JitterCount() { return _jitterInfo.size(); }
 
-    virtual void TickFrozenCheck();
-    virtual bool IsFrozen() { return _featureFrozen; };
     virtual bool UpdateOutputResolution(const NVSDK_NGX_Parameter* InParameters);
     virtual unsigned int DisplayWidth() { return _displayWidth; };
     virtual unsigned int DisplayHeight() { return _displayHeight; };

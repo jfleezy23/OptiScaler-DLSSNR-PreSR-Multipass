@@ -1,5 +1,6 @@
 ﻿#include <pch.h>
 #include "DLSSFeature_Dx12.h"
+#include <upscalers/ScopedNgxDimensionRestoration.h>
 #include <dxgi1_4.h>
 #include <Config.h>
 
@@ -41,25 +42,27 @@ bool DLSSFeatureDx12::InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_N
 
     if (NVNGXProxy::D3D12_CreateFeature() != nullptr)
     {
+        ScopedNgxDimensionRestoration restoreDimensions(InParameters);
         ProcessInitParams(InParameters);
 
-        _p_dlssHandle = &_dlssHandle;
+        NVSDK_NGX_Handle* nativeHandle = nullptr;
 
         NVSDK_NGX_Result nvResult;
         {
             ScopedSkipHeapCapture skipHeapCapture {};
 
             nvResult = NVNGXProxy::D3D12_CreateFeature()(InCommandList, NVSDK_NGX_Feature_SuperSampling, InParameters,
-                                                         &_p_dlssHandle);
+                                                         &nativeHandle);
         }
 
-        if (nvResult != NVSDK_NGX_Result_Success)
+        if (nvResult != NVSDK_NGX_Result_Success || nativeHandle == nullptr)
         {
             LOG_ERROR("_CreateFeature result: {0:X}", (unsigned int) nvResult);
             return false;
         }
         else
         {
+            _p_dlssHandle = nativeHandle;
             LOG_INFO("_CreateFeature result: NVSDK_NGX_Result_Success");
         }
     }

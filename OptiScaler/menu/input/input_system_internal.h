@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 #include <winerror.h>
 #include <Xinput.h>
 
@@ -123,6 +125,8 @@ struct InputState
     HWND InputRootHwnd = nullptr;
 
     WNDPROC OriginalWndProc = nullptr;
+    // An outer subclass can still forward callbacks for a previously active HWND.
+    std::unordered_map<HWND, WNDPROC> OriginalWndProcs;
 
     bool Initialized = false;
     bool HooksInstalled = false;
@@ -449,10 +453,6 @@ extern SetWindowsHookExA_t o_SetWindowsHookExA;
 extern SetWindowsHookExW_t o_SetWindowsHookExW;
 extern UnhookWindowsHookEx_t o_UnhookWindowsHookEx;
 extern GameInputCreate_t o_GameInputCreate;
-extern XInputGetState_t o_XInputGetState;
-extern XInputGetState_t o_XInputGetStateEx;
-extern XInputGetKeystroke_t o_XInputGetKeystroke;
-extern XInputSetState_t o_XInputSetState;
 extern DirectInput8Create_t o_DirectInput8Create;
 extern DirectInputCreateA_t o_DirectInputCreateA;
 extern DirectInputCreateW_t o_DirectInputCreateW;
@@ -488,13 +488,10 @@ bool RemoveGameInputHooksLocked();
 HRESULT WINAPI hkGameInputCreate(void** gameInput);
 
 // XInput
-void UpdateXInputIntegrationLocked();
-bool RemoveXInputHooksLocked();
-void DrainXInputKeystrokesLocked();
-DWORD WINAPI hkXInputGetState(DWORD userIndex, XINPUT_STATE* state);
-DWORD WINAPI hkXInputGetStateEx(DWORD userIndex, XINPUT_STATE* state);
-DWORD WINAPI hkXInputGetKeystroke(DWORD userIndex, DWORD reserved, PXINPUT_KEYSTROKE keystroke);
-DWORD WINAPI hkXInputSetState(DWORD userIndex, XINPUT_VIBRATION* vibration);
+void UpdateXInputIntegration();
+bool RemoveXInputHooksLocked(std::vector<HMODULE>& release);
+void RequestXInputDrainLocked();
+void FlushXInputDrains();
 
 // DirectInput
 void UpdateDirectInputIntegrationLocked();
@@ -517,6 +514,8 @@ void SetInputWindow(HWND hwnd, bool useWndProcSubclass, bool explicitInputHwnd);
 bool InstallWindowSubclass(HWND hwnd);
 bool RemoveWindowSubclass(bool preserveLostChain = false);
 bool TryGetWindowProc(HWND hwnd, WNDPROC* wndProc);
+WNDPROC OriginalWindowProcLocked(HWND hwnd);
+bool RemoveAllWindowSubclassesLocked();
 void ClearTargetWindowLocked();
 void ClearInputWindowLocked();
 bool ValidateTargetWindowLocked();

@@ -20,11 +20,19 @@ inline constexpr GUID FinishedColorSpaceKey = {
 std::string FinishedPictureStatus();
 bool WaitForFinishedPicture();
 void FinishedPictureResetCommandList(ID3D12CommandList* cmd);
-GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists) noexcept;
+GpuSubmission BeginFinishedPictureSubmission(UINT count, ID3D12CommandList* const* lists,
+                                             ID3D12CommandQueue* queue = nullptr) noexcept;
 void FinishedPictureSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
 void ApplyToFinishedPicture(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue);
+void ApplyToDx11BridgePicture(IDXGISwapChain* swapchain, ID3D12Resource* picture, ID3D12CommandQueue* queue,
+                              uint64_t dx11Frame, HWND window);
+uint64_t Dx11FinishedPresentationGeneration();
+uint64_t Dx11FinishedEvaluationBoundary();
+void InvalidateDx11FinishedPresentation();
+uint64_t TakeDx11FinishedPicture(IDXGISwapChain* presentation, IUnknown* device, HWND window);
 void ApplyToStreamlinePicture(IDXGISwapChain* swapchain, ID3D12Resource* picture, ID3D12CommandQueue* queue);
-void ApplyToFinishedPictureDx11(IDXGISwapChain* swapchain);
+void PauseStreamlinePicture(IDXGISwapChain* swapchain);
+void ApplyToFinishedPictureDx11(IDXGISwapChain* swapchain, uint64_t dx11Frame, HWND window);
 void FinishedPictureColorSpace(IDXGISwapChain* swapchain, DXGI_COLOR_SPACE_TYPE colorSpace);
 
 std::string DeferredDlssStatus();

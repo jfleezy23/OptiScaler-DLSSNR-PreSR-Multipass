@@ -26,7 +26,7 @@ cbuffer Params : register(b0)
     int Debug;
 
     float MotionSharpness;
-    float MotionTextureScale;
+    float MotionTextureScaleX;
     float MvScaleX;
     float MvScaleY;
     float MotionThreshold;
@@ -42,6 +42,7 @@ cbuffer Params : register(b0)
     int MotionHeight;
     int DepthWidth;
     int DepthHeight;
+    float MotionTextureScaleY;
 };
 
 #ifdef VK_MODE
@@ -228,7 +229,7 @@ float ComputeAdaptiveSharpness(int2 pixelCoord)
         {
             // For lower-resolution motion, map the output pixel center into motion texture space.
             // Display-size motion uses the same integer pixel coordinate directly.
-            float2 mvf = (float2(pixelCoord) + 0.5) * MotionTextureScale;
+            float2 mvf = (float2(pixelCoord) + 0.5) * float2(MotionTextureScaleX, MotionTextureScaleY);
             int2 mvCoord = int2(mvf);
             mv = SafeLoadMotion(mvCoord);
         }
@@ -245,7 +246,8 @@ float ComputeAdaptiveSharpness(int2 pixelCoord)
 
     return clamp(setSharpness, 0.0, 2.0);
 }
-
+)"
+                                      R"(
 float3 ApplyDebugTint(float3 color, float baseSharpness, float adaptiveSharpness, float edgeSharpness,
                       float finalSharpness, float distanceBoost, int debugMode)
 {

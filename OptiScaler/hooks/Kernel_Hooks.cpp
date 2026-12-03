@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include "Kernel_Hooks.h"
 
 #include "Gdi32_Hooks.h"
@@ -10,6 +10,7 @@
 #include <Util.h>
 #include <State.h>
 #include <Config.h>
+#include <dlssnr/DlssNr_StreamlinePicture.h>
 
 #include <cwctype>
 #include <misc/IdentifyGpu.h>
@@ -86,10 +87,69 @@ static inline HMODULE CheckLoad(const std::wstring& name)
     return nullptr;
 }
 
+static void ObserveNativePictureExport(HMODULE hModule, LPCSTR lpProcName)
+{
+    if (reinterpret_cast<uintptr_t>(lpProcName) <= 0xFFFF)
+        return;
+    // Observe the external provider's export only after its original loader has
+    // completed, but before Streamline caches the presentation callbacks.
+    try
+    {
+        if (State::Instance().externalFrameGeneration && !State::Instance().isShuttingDown &&
+            strcmp(lpProcName, "slGetPluginFunction") == 0)
+        {
+            static thread_local bool resolvingPictureHook = false;
+            if (resolvingPictureHook)
+                return;
+            struct ResolutionScope
+            {
+                bool& value;
+                explicit ResolutionScope(bool& flag) : value(flag) { value = true; }
+                ~ResolutionScope() { value = false; }
+            } scope(resolvingPictureHook);
+            // The native binding owns publication. Do not serialize module queries under a private lock.
+            if (!StreamlineHooks::isDlssgHooked() && !DlssNr::StreamlinePicture::IsNativeExportHooked(hModule))
+            {
+                wchar_t modulePath[MAX_PATH] {};
+                const auto length = GetModuleFileNameW(hModule, modulePath, MAX_PATH);
+                if (length && length < MAX_PATH)
+                {
+                    auto path = std::filesystem::path(modulePath).lexically_normal().wstring();
+                    to_lower_in_place(path);
+                    const auto filename = std::filesystem::path(path).filename().wstring();
+                    auto localPath = (std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"streamline")
+                                         .lexically_normal()
+                                         .wstring();
+                    to_lower_in_place(localPath);
+                    std::replace(localPath.begin(), localPath.end(), L'/', L'\\');
+                    while (!localPath.empty() && localPath.back() == L'\\')
+                        localPath.pop_back();
+                    const bool local = !localPath.empty() && (path == localPath || (path.starts_with(localPath) &&
+                                                                                    path.size() > localPath.size() &&
+                                                                                    path[localPath.size()] == L'\\'));
+                    const bool nativeDlssg =
+                        !local && (filename == L"sl.dlss_g.dll" ||
+                                   (path.contains(L"\\versions\\") && path.contains(L"\\sl_dlss_g_")));
+                    if (nativeDlssg)
+                    {
+                        StreamlineHooks::hookDlssg(hModule);
+                        if (DlssNr::StreamlinePicture::IsNativeExportHooked(hModule))
+                            LOG_INFO("DLSS-NR: native Streamline picture export observed and hooked, module {:X}",
+                                     reinterpret_cast<uintptr_t>(hModule));
+                    }
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+        // Optional NR observation must never replace or break the provider's export.
+    }
+}
+
 VALIDATE_HOOK(hk_K32_GetProcAddress, Kernel32Proxy::PFN_GetProcAddress)
 FARPROC WINAPI KernelHooks::hk_K32_GetProcAddress(HMODULE hModule, LPCSTR lpProcName)
 {
-
     if ((size_t) lpProcName < 0x000000000000F000)
     {
         if (hModule == dllModule)
@@ -98,11 +158,7 @@ FARPROC WINAPI KernelHooks::hk_K32_GetProcAddress(HMODULE hModule, LPCSTR lpProc
         return o_K32_GetProcAddress(hModule, lpProcName);
     }
 
-    // if (hModule == dllModule && lpProcName != nullptr)
-    //{
-    //     LOG_TRACE("Trying to get process address of {}, caller: {}", lpProcName,
-    //               Util::WhoIsTheCaller(_ReturnAddress()));
-    // }
+    ObserveNativePictureExport(hModule, lpProcName);
 
     // FSR 4 Init in case of missing amdxc64.dll
     // 2nd check is amdxcffx64.dll trying to queue amdxc64 but amdxc64 not being loaded.
@@ -269,6 +325,8 @@ FARPROC WINAPI KernelHooks::hk_KB_GetProcAddress(HMODULE hModule, LPCSTR lpProcN
 
         return o_KB_GetProcAddress(hModule, lpProcName);
     }
+
+    ObserveNativePictureExport(hModule, lpProcName);
 
     // if (hModule == dllModule && lpProcName != nullptr)
     //{

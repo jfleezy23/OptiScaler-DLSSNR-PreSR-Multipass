@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "Reflex_Hooks.h"
+#include "FpsLimitSync.h"
 #include <Config.h>
 
 #include <nvapi/fakenvapi.h>
@@ -14,6 +15,15 @@
 
 static inline uint64_t _lastFrameId[20] = { 0 };
 static inline IUnknown* _lastDev[20] = { 0 };
+
+static inline bool IsXeFGActive()
+{
+    const auto& state = State::Instance();
+    return !state.externalFrameGeneration && state.activeFgOutput == FGOutput::XeFG &&
+           state.currentFGSwapchain != nullptr && state.currentFG != nullptr &&
+           // ForceXeLL is a restart-resolved latency-only session, not active generation.
+           (state.activeFgInput == FGInput::ForceXeLL || (state.currentFG->IsActive() && !state.currentFG->IsPaused()));
+}
 
 // #define LOG_REFLEX_CALLS
 
@@ -34,7 +44,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_SetSleepMode(IUnknown* pDev, NV_SET_SLEEP_
     if (_minimumIntervalUs != 0)
         pSetSleepModeParams->minimumIntervalUs = _minimumIntervalUs;
 
-    if (State::Instance().activeFgOutput == FGOutput::XeFG)
+    if (IsXeFGActive())
         return nvapi_calls::NvAPI_D3D_SetSleepMode(pDev, pSetSleepModeParams);
 
     return o_NvAPI_D3D_SetSleepMode(pDev, pSetSleepModeParams);
@@ -80,7 +90,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_Sleep(IUnknown* pDev)
         }
     }
 
-    if (State::Instance().activeFgOutput == FGOutput::XeFG)
+    if (IsXeFGActive())
         return nvapi_calls::NvAPI_D3D_Sleep(pDev);
 
     _lastSleepDev = pDev;
@@ -93,7 +103,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_GetLatency(IUnknown* pDev, NV_LATENCY_RESU
     LOG_FUNC();
 #endif
 
-    if (State::Instance().activeFgOutput == FGOutput::XeFG)
+    if (IsXeFGActive())
         return nvapi_calls::NvAPI_D3D_GetLatency(pDev, pGetLatencyParams);
 
     return o_NvAPI_D3D_GetLatency(pDev, pGetLatencyParams);
@@ -114,7 +124,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_SetLatencyMarker(IUnknown* pDev,
     const bool isRtssMarker = (pSetLatencyMarkerParams->frameID >> 32) != 0;
 
     // Some games just stop sending any async markers when DLSSG is disabled, so a reset is needed
-    if (!isRtssMarker && _lastAsyncMarkerFrameId + 10 < pSetLatencyMarkerParams->frameID)
+    if (FpsLimitSync::AsyncMarkersStopped(isRtssMarker, _lastAsyncMarkerFrameId, pSetLatencyMarkerParams->frameID))
     {
         _FgNumFramesToGenerate = 0;
     }
@@ -122,7 +132,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_SetLatencyMarker(IUnknown* pDev,
     // RTSS reflex markers have a frameid marker in the high bits
     if (isRtssMarker)
     {
-        if (!State::Instance().rtssReflexInjection && State::Instance().activeFgOutput == FGOutput::XeFG)
+        if (!State::Instance().rtssReflexInjection && IsXeFGActive())
         {
             ImGuiToast notification { ImGuiToastType::Info, 10000 };
             notification.setTitle("RTSS + XeFG Active");
@@ -291,7 +301,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D_SetLatencyMarker(IUnknown* pDev,
         }
     }
 
-    if (State::Instance().activeFgOutput == FGOutput::XeFG)
+    if (IsXeFGActive())
         return nvapi_calls::NvAPI_D3D_SetLatencyMarker(pDev, pSetLatencyMarkerParams);
 
     return o_NvAPI_D3D_SetLatencyMarker(pDev, pSetLatencyMarkerParams);
@@ -378,7 +388,7 @@ NvAPI_Status ReflexHooks::hkNvAPI_D3D12_SetAsyncFrameMarker(ID3D12CommandQueue* 
     //    }
     //}
 
-    if (State::Instance().activeFgOutput == FGOutput::XeFG)
+    if (IsXeFGActive())
         return nvapi_calls::NvAPI_D3D12_SetAsyncFrameMarker(pCommandQueue, pSetAsyncFrameMarkerParams);
 
     return o_NvAPI_D3D12_SetAsyncFrameMarker(pCommandQueue, pSetAsyncFrameMarkerParams);
@@ -613,8 +623,9 @@ void ReflexHooks::update(bool fgActive, bool isVulkan)
     else if (_lastSleepDev)
     {
         // Don't use when: Real Reflex markers + FSR FG + Reflex disabled, causes huge input latency
-        State::Instance().reflexLimitsFps =
-            fakenvapi::isUsingAsMainNvapi() || !fgActive || _lastSleepParams.bLowLatencyMode;
+        State::Instance().reflexLimitsFps = fakenvapi::isUsingAsMainNvapi() ||
+                                            State::Instance().activeFgOutput != FGOutput::FSRFG || !fgActive ||
+                                            _lastSleepParams.bLowLatencyMode;
         State::Instance().reflexShowWarning = State::Instance().activeFgOutput == FGOutput::FSRFG &&
                                               !fakenvapi::isUsingAsMainNvapi() && fgActive &&
                                               _lastSleepParams.bLowLatencyMode;
@@ -691,9 +702,10 @@ void ReflexHooks::update(bool fgActive, bool isVulkan)
 
     // TODO: replace fgActive with _FgNumFramesToGenerate
     // _FgNumFramesToGenerate needs to be correctly updated
-    if (fgActive && State::Instance().activeFgOutput == FGOutput::FSRFG)
+    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
     {
-        currentFps /= 2;
+        if (fgActive)
+            currentFps /= 2;
     }
     else if (_FgNumFramesToGenerate > 0 && fakenvapi::isUsingAsMainNvapi() &&
              fakenvapi::getCurrentMode() != LowLatencyMode::XeLL)
@@ -725,7 +737,7 @@ void ReflexHooks::setFPSLimit(float fps)
         memcpy(&temp, &_lastSleepParams, sizeof(NV_SET_SLEEP_MODE_PARAMS));
         temp.minimumIntervalUs = _minimumIntervalUs;
 
-        if (State::Instance().activeFgOutput == FGOutput::XeFG)
+        if (IsXeFGActive())
             nvapi_calls::NvAPI_D3D_SetSleepMode(_lastSleepDev, &temp);
         else
             o_NvAPI_D3D_SetSleepMode(_lastSleepDev, &temp);

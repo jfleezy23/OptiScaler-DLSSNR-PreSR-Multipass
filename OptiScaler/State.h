@@ -1,8 +1,9 @@
 ﻿#pragma once
-#include "upscalers/IFeature.h"
+#include "upscalers/MenuFeatureSnapshot.h"
 
 #include "misc/Quirks.h"
 #include "misc/SkipSpoof.h"
+#include "misc/LoaderModuleRegistry.h"
 #include "framegen/IFGFeature_Dx12.h"
 #include <inputs/FG/Streamline_Inputs_Dx12.h>
 #include <inputs/FG/Streamline_Inputs_Sl1_Dx12.h>
@@ -253,6 +254,7 @@ class State
     // for realtime changes
     ankerl::unordered_dense::map<unsigned int, bool> changeBackend;
     Upscaler newBackend = Upscaler::Reset;
+    uint64_t backendChangeGeneration = 0;
 
     // XeSS debug stuff
     bool xessDebug = false;
@@ -355,7 +357,8 @@ class State
     ApiUpscalerInput currentInputApiName;
 
     bool isShuttingDown = false;
-    std::set<PVOID> modulesToFree;
+    // Process lifetime storage also keeps a busy registry alive after a nonblocking detach.
+    LoaderModuleRegistry& modulesToFree = *new LoaderModuleRegistry;
 
     // menu warnings
     bool fgSettingsChanged = false;
@@ -365,6 +368,65 @@ class State
     std::optional<std::wstring> nvngxReplacement = std::nullopt;
     bool libxessExists = false;
     bool fsrHooks = false;
+
+    // A callback may inspect a live feature while the owner waits to withdraw it.
+    // The callback must not retain its pointer beyond this scope.
+    template <typename Callback> decltype(auto) WithCurrentFeature(Callback&& read)
+    {
+        std::lock_guard lock(_currentFeatureMutex);
+        return read(currentFeature);
+    }
+
+    uint64_t SetCurrentFeature(IFeature* feature)
+    {
+        std::lock_guard lock(_currentFeatureMutex);
+        if (currentFeature != feature)
+            SelectCurrentFeature(feature);
+        return _currentFeatureEpoch;
+    }
+
+    void ClearCurrentFeature(IFeature* expected)
+    {
+        std::lock_guard lock(_currentFeatureMutex);
+        if (currentFeature == expected)
+            SelectCurrentFeature(nullptr);
+    }
+
+    // Do not overwrite a replacement selected during evaluation, even if an address is reused.
+    void RefreshCurrentFeatureMenu(IFeature* expected, uint64_t epoch)
+    {
+        std::lock_guard lock(_currentFeatureMutex);
+        if (currentFeature != expected || _currentFeatureEpoch != epoch || !_menuFeature)
+            return;
+
+        const bool frozen = _menuFeature->frozen;
+        _menuFeature = MenuFeatureSnapshot::Capture(*expected);
+        _menuFeature->frozen = frozen;
+    }
+
+    std::optional<MenuFeatureSnapshot> ReadCurrentFeatureMenu()
+    {
+        std::lock_guard lock(_currentFeatureMutex);
+        return _menuFeature;
+    }
+
+    void TickCurrentFeatureMenu()
+    {
+        std::lock_guard lock(_currentFeatureMutex);
+        if (!_menuFeature || !_menuFeature->inited)
+            return;
+
+        if (_lastMenuFrameCount != _menuFeature->frameCount)
+        {
+            _lastMenuFrameCount = _menuFeature->frameCount;
+            _unchangedMenuPresents = 0;
+        }
+        else if (_unchangedMenuPresents <= 10)
+        {
+            ++_unchangedMenuPresents;
+        }
+        _menuFeature->frozen = _unchangedMenuPresents > 10;
+    }
 
     IFeature* currentFeature = nullptr;
     IFGFeature_Dx12* currentFG = nullptr;
@@ -456,6 +518,27 @@ class State
     inline static bool _serveOriginal = false;
     inline static UINT _serveOwner = 0;
 
+    // Called under _currentFeatureMutex before making a different owner visible.
+    void SelectCurrentFeature(IFeature* feature)
+    {
+        currentFeature = feature;
+        ++_currentFeatureEpoch;
+        _menuFeature.reset();
+        detailedGpuTimes.clear();
+        _lastMenuFrameCount = 0;
+        _unchangedMenuPresents = 0;
+        if (feature)
+        {
+            _menuFeature = MenuFeatureSnapshot::Capture(*feature);
+            _lastMenuFrameCount = _menuFeature->frameCount;
+        }
+    }
+
+    std::mutex _currentFeatureMutex;
+    uint64_t _currentFeatureEpoch = 0;
+    std::optional<MenuFeatureSnapshot> _menuFeature;
+    long _lastMenuFrameCount = 0;
+    unsigned int _unchangedMenuPresents = 0;
     State() = default;
 };
 

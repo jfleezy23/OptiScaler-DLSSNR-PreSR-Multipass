@@ -1,7 +1,10 @@
 ﻿#include "pch.h"
+#include <dlssnr/DlssNr_OwnNr.h>
 #include <dlssnr/DlssNr_MenuOverlay.h>
 #include "menu_common.h"
 #include "menu_viewport.h"
+#include "MenuLayout.h"
+#include <cstdarg>
 #if defined(OPTISCALER_RTX40_MFG)
 #include <framegen/dlssg/MfgUnlock.h>
 #endif
@@ -18,6 +21,7 @@
 #include "input/input_system.h"
 
 #include "font/Hack_Compressed.h"
+#include "MenuWorkspace.h"
 
 #include <proxies/XeSS_Proxy.h>
 #include <proxies/XeFG_Proxy.h>
@@ -46,6 +50,7 @@
 #include <memory>
 #include <type_traits>
 #include <misc/IdentifyGpu.h>
+#include <misc/FrameLimitPolicy.h>
 #include <hooks/Xell_Hooks.h>
 #include <low_latency/input/input_common.h>
 
@@ -59,10 +64,15 @@ enum class UiTargetMode
 };
 
 #define MARK_ALL_BACKENDS_CHANGED()                                                                                    \
-    for (auto& singleChangeBackend : State::Instance().changeBackend)                                                  \
-        singleChangeBackend.second = true;
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ++State::Instance().backendChangeGeneration;                                                                   \
+        for (auto& singleChangeBackend : State::Instance().changeBackend)                                              \
+            singleChangeBackend.second = true;                                                                         \
+    } while (0)
 
-static float fontSize = 14.0f; // just changing this doesn't make other elements scale ideally
+static float fontSize = 14.0f;
+static float menuFontSize = 14.0f;
 static ImVec2 overlaySize(0.0f, 0.0f);
 static ImVec2 overlayPosition(-1000.0f, -1000.0f);
 static bool _hdrTonemapApplied = false;
@@ -83,7 +93,6 @@ static std::string selectedUpscalerName = "";
 static Upscaler currentBackend = Upscaler::Reset;
 static std::string currentBackendName = "";
 static int refreshRate = 0;
-static ImVec2 lastPosition(-1000.0f, -1000.0f);
 
 static ImVec2 splashPosition(-1000.0f, -1000.0f);
 static ImVec2 splashSize(0.0f, 0.0f);
@@ -178,7 +187,7 @@ static float lastMenuScale = 0.0f;
 static CustomOptional<uint32_t> comboPreset { 0 };
 static int lastKey = 0;
 static bool inputDlssNr = false;
-static bool capturingKey = false;
+static int capturingKey = 0; // ID of the active keybind, or zero.
 
 template <typename T, size_t N> struct RingBuffer
 {
@@ -357,12 +366,20 @@ void MenuCommon::ShowResetButton(CustomOptional<bool, NoDefault>* initFlag, std:
     ImGui::EndDisabled();
 }
 
+static std::optional<Upscaler> ActiveUpscaler()
+{
+    if (const auto feature = State::Instance().ReadCurrentFeatureMenu())
+        return feature->backend;
+    return std::nullopt;
+}
+
 inline void MenuCommon::ReInitUpscaler()
 {
-    if (!State::Instance().currentFeature)
+    const auto backend = ActiveUpscaler();
+    if (!backend)
         return;
 
-    if (State::Instance().currentFeature->GetUpscalerType() == Upscaler::DLSSD)
+    if (backend == Upscaler::DLSSD)
         State::Instance().newBackend = Upscaler::DLSSD;
     else
         State::Instance().newBackend = currentBackend;
@@ -382,7 +399,6 @@ class Keybind
 {
     std::string name;
     int id;
-    bool waitingForKey = false;
 
   public:
     Keybind(std::string name, int id) : name(name), id(id) {}
@@ -441,13 +457,12 @@ class Keybind
         ImGui::PushID(id);
         if (ImGui::Button(name.c_str()))
         {
-            waitingForKey = true;
-            capturingKey = true;
+            capturingKey = id;
             lastKey = 0;
         }
         ImGui::PopID();
 
-        if (waitingForKey)
+        if (capturingKey == id)
         {
             ImGui::SameLine();
             ImGui::Text("Press any key...");
@@ -457,8 +472,7 @@ class Keybind
 
             if (lastKey == VK_ESCAPE)
             {
-                waitingForKey = false;
-                capturingKey = false;
+                capturingKey = 0;
                 return;
             }
 
@@ -466,8 +480,7 @@ class Keybind
                 lastKey = UnboundKey;
 
             configKey = lastKey;
-            waitingForKey = false;
-            capturingKey = false;
+            capturingKey = 0;
             return;
         }
 
@@ -483,29 +496,6 @@ class Keybind
         ImGui::PopID();
     }
 };
-
-Upscaler MenuCommon::GetBackendCode(const API api)
-{
-    if (auto feature = State::Instance().currentFeature)
-        return feature->GetUpscalerType();
-
-    Upscaler upscaler;
-
-    if (api == DX11)
-        upscaler = Config::Instance()->Dx11Upscaler.value_or_default();
-    else if (api == DX12)
-        upscaler = Config::Instance()->Dx12Upscaler.value_or_default();
-    else
-        upscaler = Config::Instance()->VulkanUpscaler.value_or_default();
-
-    return upscaler;
-}
-
-void MenuCommon::GetCurrentBackendInfo(const API api, Upscaler& upscaler, std::string* name)
-{
-    upscaler = GetBackendCode(api);
-    *name = UpscalerDisplayName(upscaler, api);
-}
 
 void MenuCommon::RenderUpscalerCombo(const API api, Upscaler currentUpscaler, const std::vector<Upscaler>& options)
 {
@@ -622,9 +612,9 @@ template <HasDefaultValue B> void MenuCommon::AddResourceBarrier(std::string nam
     }
 }
 
-static uint32_t GetPresetIndex(IFeature* feature, bool dlssd = false)
+static uint32_t GetPresetIndex(const MenuFeatureSnapshot& feature, bool dlssd = false)
 {
-    auto ratio = (float) feature->TargetWidth() / (float) feature->RenderWidth();
+    auto ratio = (float) feature.targetWidth / (float) feature.renderWidth;
 
     if (!dlssd)
     {
@@ -891,7 +881,7 @@ static UiTargetMode getUiTargetMode()
     {
         // We have no reliable swapchain/output color-space information here.
         // Only classify the upscaled working image.
-        if (state.currentFeature && state.currentFeature->IsHdr())
+        if (const auto feature = State::Instance().ReadCurrentFeatureMenu(); feature && feature->hdr)
             return UiTargetMode::LinearHDR;
 
         return UiTargetMode::SDR;
@@ -1151,6 +1141,14 @@ inline static std::string GetDispatchString(UINT source)
     }
 }
 
+static ImVec4 EffectiveMenuAccent(const Config& config)
+{
+    if (!config.MenuAccentColorR.has_value() && !config.MenuAccentColorG.has_value() && !config.MenuAccentColorB.has_value())
+        return { 0.36f, 0.62f, 0.98f, 1.0f };
+    return { config.MenuAccentColorR.value_or_default(), config.MenuAccentColorG.value_or_default(),
+             config.MenuAccentColorB.value_or_default(), 1.0f };
+}
+
 void MenuCommon::ApplyThemeStyle()
 {
     if (ImGui::GetCurrentContext() == nullptr)
@@ -1193,17 +1191,16 @@ void MenuCommon::ApplyThemeStyle()
                       Clamp01(lum + (color.z - lum) * amount), color.w);
     };
 
-    ImVec4 accent = ImVec4(conf->MenuAccentColorR.value_or_default(), conf->MenuAccentColorG.value_or_default(),
-                           conf->MenuAccentColorB.value_or_default(), 1.0f);
+    const ImVec4 accent = EffectiveMenuAccent(*conf);
 
     ImVec4 bgAccent = ImVec4(conf->MenuBGColorR.value_or_default(), conf->MenuBGColorG.value_or_default(),
                              conf->MenuBGColorB.value_or_default(), 1.0f);
 
     float luminance = Luminance(accent);
 
-    const ImVec4 bgDark = lightTheme ? ImVec4(0.80f, 0.82f, 0.86f, 1.00f) : ImVec4(0.09f, 0.09f, 0.10f, 1.00f);
-    const ImVec4 bgMid = lightTheme ? ImVec4(0.89f, 0.91f, 0.95f, 1.00f) : ImVec4(0.11f, 0.11f, 0.12f, 1.00f);
-    const ImVec4 bgLight = lightTheme ? ImVec4(0.96f, 0.97f, 0.99f, 1.00f) : ImVec4(0.14f, 0.14f, 0.15f, 1.00f);
+    const ImVec4 bgDark = lightTheme ? ImVec4(0.80f, 0.82f, 0.86f, 1.00f) : ImVec4(0.067f, 0.082f, 0.110f, 1.00f);
+    const ImVec4 bgMid = lightTheme ? ImVec4(0.89f, 0.91f, 0.95f, 1.00f) : ImVec4(0.090f, 0.114f, 0.149f, 1.00f);
+    const ImVec4 bgLight = lightTheme ? ImVec4(0.96f, 0.97f, 0.99f, 1.00f) : ImVec4(0.125f, 0.176f, 0.259f, 1.00f);
 
     const ImVec4 textPrimary = lightTheme ? ImVec4(0.05f, 0.06f, 0.08f, 1.00f) : ImVec4(0.90f, 0.93f, 0.95f, 1.00f);
     const ImVec4 textDim = lightTheme ? ImVec4(0.22f, 0.25f, 0.31f, 1.00f) : ImVec4(0.54f, 0.58f, 0.62f, 1.00f);
@@ -1362,6 +1359,56 @@ void MenuCommon::ApplyThemeStyle()
     c[ImGuiCol_NavWindowingDimBg] = dimBg;
     c[ImGuiCol_ModalWindowDimBg] = modalDimBg;
 
+    // Give the default dark theme neutral surfaces. Explicit colour themes keep their configured palette.
+    const bool defaultDark = !lightTheme &&
+                             !conf->MenuBGColorR.has_value() && !conf->MenuBGColorG.has_value() && !conf->MenuBGColorB.has_value() &&
+                             !conf->MenuAccentColorR.has_value() && !conf->MenuAccentColorG.has_value() && !conf->MenuAccentColorB.has_value();
+    if (defaultDark)
+    {
+        auto gray = [](int level, float alpha = 1.0f) {
+            const float value = level / 255.0f;
+            return ImVec4(value, value, value, alpha);
+        };
+        const float opacity = Clamp01(conf->MenuBGColorA.value_or_default());
+        const ImVec4 control = gray(53);
+        const ImVec4 hover = gray(65);
+        const ImVec4 pressed = gray(77);
+        const ImVec4 border = gray(68);
+
+        c[ImGuiCol_Text] = gray(240);
+        c[ImGuiCol_TextDisabled] = gray(176);
+        c[ImGuiCol_WindowBg] = gray(25, opacity);
+        c[ImGuiCol_ChildBg] = gray(34, Clamp01(minAlpha + 0.10f));
+        c[ImGuiCol_PopupBg] = gray(42, 0.98f);
+        c[ImGuiCol_TitleBg] = gray(31);
+        c[ImGuiCol_TitleBgActive] = gray(39);
+        c[ImGuiCol_TitleBgCollapsed] = gray(31, 0.75f);
+        c[ImGuiCol_MenuBarBg] = gray(31);
+        c[ImGuiCol_DockingEmptyBg] = gray(25);
+        c[ImGuiCol_Border] = c[ImGuiCol_Separator] = border;
+        c[ImGuiCol_FrameBg] = gray(48, Clamp01(minAlpha + 0.15f));
+        c[ImGuiCol_Button] = control;
+        c[ImGuiCol_Header] = c[ImGuiCol_TabSelected] = hover;
+        c[ImGuiCol_Tab] = c[ImGuiCol_TabDimmedSelected] = control;
+        c[ImGuiCol_TabDimmed] = gray(39);
+        c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_ButtonHovered] = hover;
+        c[ImGuiCol_HeaderHovered] = c[ImGuiCol_TabHovered] = pressed;
+        c[ImGuiCol_FrameBgActive] = c[ImGuiCol_ButtonActive] = pressed;
+        c[ImGuiCol_HeaderActive] = pressed;
+        c[ImGuiCol_ScrollbarBg] = gray(29, Clamp01(minAlpha + 0.20f));
+        c[ImGuiCol_ScrollbarGrab] = gray(91);
+        c[ImGuiCol_ScrollbarGrabHovered] = gray(115);
+        c[ImGuiCol_ScrollbarGrabActive] = gray(138);
+        c[ImGuiCol_TableHeaderBg] = gray(44, Clamp01(minAlpha + 0.25f));
+        c[ImGuiCol_TableBorderStrong] = c[ImGuiCol_TreeLines] = border;
+        c[ImGuiCol_TableBorderLight] = gray(53);
+        c[ImGuiCol_CheckMark] = c[ImGuiCol_NavCursor] = accent;
+        c[ImGuiCol_SliderGrab] = accent;
+        c[ImGuiCol_SliderGrabActive] = Mix(accent, gray(255), 0.20f);
+        c[ImGuiCol_NavWindowingDimBg] = gray(25, 0.20f);
+        c[ImGuiCol_ModalWindowDimBg] = gray(12, 0.55f);
+    }
+
     _hdrTonemapApplied = false;
     MenuHdrCheck(ImGui::GetIO());
 }
@@ -1399,7 +1446,7 @@ struct MenuCommon::RenderMenuContext
     State& state;
     decltype(Config::Instance()) config;
     ImGuiIO& io;
-    IFeature* currentFeature = nullptr;
+    std::optional<MenuFeatureSnapshot> currentFeature;
 
     double now = 0.0;
     double frameTime = 0.0;
@@ -1480,7 +1527,7 @@ void MenuCommon::UpdateMenuInputMode(RenderMenuContext& ctx)
     }
     else
     {
-        capturingKey = false;
+        capturingKey = 0;
         hasGamepad = (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
         io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
         io.ConfigFlags = ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoKeyboard;
@@ -1519,13 +1566,20 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
         if (inputDlssNr)
         {
             inputDlssNr = false;
-            config->DlssNrEnabled = !config->DlssNrEnabled.value_or_default();
+            if (DlssNr::OwnNrAllowed())
+            {
+                config->DlssNrEnabled = !config->DlssNrEnabled.value_or_default();
+                DlssNr::RequestHistoryReset();
+            }
             LOG_DEBUG("Neural Rendering toggle key pressed, setting DlssNrEnabled to {}",
                       config->DlssNrEnabled.value_or_default());
 
             ImGuiToast toast { ImGuiToastType::Info, 2000 };
             toast.setTitle("DLSS Neural Rendering");
-            toast.setContent(config->DlssNrEnabled.value_or_default() ? "On" : "Off");
+            toast.setContent(DlssNr::GameNr::Active()                   ? DlssNr::GameNrActiveMessage
+                             : DlssNr::DriverGate::Blocked()            ? DlssNr::DriverGate::UnsupportedDriverReason
+                             : config->DlssNrEnabled.value_or_default() ? "On"
+                                                                        : "Off");
             ImGui::InsertNotification(toast);
         }
 
@@ -1555,13 +1609,11 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
                 state.artursFgFileAvailable = enablerExists.Get(optiPath / L"dlss-enabler-headless.dll");
                 state.nukemsFgFileAvailable = nukemsExists.Get(optiPath / L"dlssg_to_fsr3_amd_is_better.dll");
 
-                if (State::Instance().currentFeature != nullptr)
-                {
-                    if (State::Instance().currentFeature->GetUpscalerType() == Upscaler::DLSSD)
-                        comboPreset = config->DLSSDRenderPresetForAll.value_or_default();
-                    else if (State::Instance().currentFeature->GetUpscalerType() == Upscaler::DLSS)
-                        comboPreset = config->RenderPresetForAll.value_or_default();
-                }
+                const auto backend = ActiveUpscaler();
+                if (backend == Upscaler::DLSSD)
+                    comboPreset = config->DLSSDRenderPresetForAll.value_or_default();
+                else if (backend == Upscaler::DLSS)
+                    comboPreset = config->RenderPresetForAll.value_or_default();
             }
             else
             {
@@ -1979,8 +2031,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             std::string thirdLine = "";
 
             auto fg = state.currentFG;
-            auto fgText = (fg != nullptr && fg->IsActive() && !fg->IsPaused()) ? (" (" + std::string(fg->Name()) + ")")
-                                                                               : std::string();
+            auto fgText = (fg != nullptr && fg->IsGenerating() && !fg->IsPassthrough())
+                              ? (" (" + std::string(fg->Name()) + ")")
+                              : std::string();
 
             const int fakeFramesCount = state.dlssgDetectedInterpolationCount;
             auto formatFg = [&](std::string_view name, int maxFakeFrames)
@@ -2017,7 +2070,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             }
 
             const auto overlayType = config->FpsOverlayType.value_or_default();
-            const bool hasFeature = currentFeature && !currentFeature->IsFrozen();
+            const bool hasFeature = currentFeature && !currentFeature->frozen;
 
             // Prepare Line 1
             std::string featurePart;
@@ -2025,15 +2078,15 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 
             if (hasFeature)
             {
-                const bool usesDx12CompatLayer = currentFeature->IsWithDx12();
+                const bool usesDx12CompatLayer = currentFeature->withDx12;
 
                 featurePart = StrFmt(" | %s -> %s %u.%u.%u%s", ApiUpscalerInputName(state.currentInputApiName).c_str(),
-                                     currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                                     currentFeature->Version().minor, currentFeature->Version().patch,
+                                     currentFeature->ShortName().c_str(), currentFeature->version.major,
+                                     currentFeature->version.minor, currentFeature->version.patch,
                                      usesDx12CompatLayer ? " w/Dx12" : "");
             }
 
-            if (fg != nullptr && fg->IsActive() && !fg->IsPaused())
+            if (fg != nullptr && fg->IsGenerating() && !fg->IsPassthrough())
             {
                 const double baseFps = frameRate / (double) (fg->GetInterpolatedFrameCount() + 1);
 
@@ -2354,24 +2407,10 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
-    auto config = ctx.config;
     auto& currentFeature = ctx.currentFeature;
-    auto& menuResScale = ctx.menuResScale;
     auto& versionStatus = ctx.versionStatus;
     auto& currentVersionText = ctx.currentVersionText;
     auto& primaryGpu = *ctx.primaryGpu;
-
-    if (!_showMipmapCalcWindow && !_showHudlessWindow && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
-        ImGui::SetWindowFocus();
-
-    if (config->MenuScale.has_value())
-    {
-        _selectedScale = ((int) (menuResScale * 10.0f)) - 4;
-    }
-    else
-    {
-        _selectedScale = 0;
-    }
 
     if (versionStatus.completed)
     {
@@ -2404,14 +2443,10 @@ void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
     }
 
     // No active upscaler message
-    if (currentFeature == nullptr || !currentFeature->IsInited())
+    if (!currentFeature || !currentFeature->inited)
     {
         ImGui::Spacing();
 
-        if (config->UseHQFont.value_or_default())
-            ImGui::PushFontSize(std::round(fontSize * menuResScale * 2.5f));
-        else
-            ImGui::SetWindowFontScale(menuResScale * 2.5f);
 
         if (state.nvngxExists || state.nvngxReplacement.has_value() ||
             (state.libxessExists || XeSSProxy::Module() != nullptr))
@@ -2433,14 +2468,9 @@ void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
 
             std::string joinedUpscalers(joined.begin(), joined.end());
 
-            ImGui::Text("Please select %s as upscaler from game\noptions and load a save game "
-                        "to enable Opti settings.\nUpscalers don't always work in menus.",
+            ImGui::TextWrapped("Select %s in the game and load a save to access the active upscaler controls.",
                         joinedUpscalers.c_str());
 
-            if (config->UseHQFont.value_or_default())
-                ImGui::PopFontSize();
-            else
-                ImGui::SetWindowFontScale(menuResScale);
 
             ImGui::Spacing();
 
@@ -2476,28 +2506,16 @@ void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
             ImGui::Text("Can't find nvngx.dll and libxess.dll and FSR inputs\nUpscaling support will NOT work.");
             ImGui::Spacing();
 
-            if (config->UseHQFont.value_or_default())
-                ImGui::PopFont();
-            else
-                ImGui::SetWindowFontScale(menuResScale);
         }
     }
-    else if (currentFeature->IsFrozen())
+    else if (currentFeature->frozen)
     {
         ImGui::Spacing();
 
-        if (config->UseHQFont.value_or_default())
-            ImGui::PushFontSize(std::round(fontSize * menuResScale * 3.0f));
-        else
-            ImGui::SetWindowFontScale(menuResScale * 3.0f);
 
         ImGui::Text("%s is active, but not currently used by the game\nPlease enter the game",
                     currentFeature->Name().c_str());
 
-        if (config->UseHQFont.value_or_default())
-            ImGui::PopFont();
-        else
-            ImGui::SetWindowFontScale(menuResScale);
     }
 }
 
@@ -2509,20 +2527,19 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
 
-    if (currentFeature != nullptr && !currentFeature->IsFrozen())
+    if (currentFeature && !currentFeature->frozen)
     {
         // UPSCALERS -----------------------------
         ImGui::SeparatorText("Upscalers");
         ShowTooltip("Which copium do you choose?");
 
-        GetCurrentBackendInfo(state.api, currentBackend, &currentBackendName);
 
         std::string spoofingText;
 
         ImGui::PushItemWidth(180.0f * menuResScale);
 
-        const bool usesDlssd = currentFeature->GetUpscalerType() == Upscaler::DLSSD;
-        const bool usesDx12CompatLayer = currentFeature->IsWithDx12();
+        const bool usesDlssd = currentFeature->backend == Upscaler::DLSSD;
+        const bool usesDx12CompatLayer = currentFeature->withDx12;
 
         switch (state.api)
         {
@@ -2530,8 +2547,8 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Text(primaryGpu.name.c_str());
 
             ImGui::Text("D3D11 %s| %s %d.%d.%d%s", primaryGpu.usesDxvk ? "(DXVK) " : "",
-                        currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                        currentFeature->Version().minor, currentFeature->Version().patch,
+                        currentFeature->ShortName().c_str(), currentFeature->version.major,
+                        currentFeature->version.minor, currentFeature->version.patch,
                         usesDx12CompatLayer ? " w/Dx12" : "");
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::Text("| Input: %s", ApiUpscalerInputName(state.currentInputApiName).c_str());
@@ -2549,8 +2566,8 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Text(primaryGpu.name.c_str());
 
             ImGui::Text("D3D12 %s| %s %d.%d.%d", primaryGpu.usesDxvk ? "(DXVK) " : "",
-                        currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                        currentFeature->Version().minor, currentFeature->Version().patch);
+                        currentFeature->ShortName().c_str(), currentFeature->version.major,
+                        currentFeature->version.minor, currentFeature->version.patch);
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::Text("| Input: %s", ApiUpscalerInputName(state.currentInputApiName).c_str());
 
@@ -2567,8 +2584,8 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ImGui::Text(primaryGpu.name.c_str());
 
             ImGui::Text("Vulkan %s| %s %d.%d.%d%s", primaryGpu.usesDxvk ? "(DXVK) " : "",
-                        currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                        currentFeature->Version().minor, currentFeature->Version().patch,
+                        currentFeature->ShortName().c_str(), currentFeature->version.major,
+                        currentFeature->version.minor, currentFeature->version.patch,
                         usesDx12CompatLayer ? " w/Dx12" : "");
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::Text("| Input: %s", ApiUpscalerInputName(state.currentInputApiName).c_str());
@@ -2612,7 +2629,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             }
         }
 
-        if (currentFeature->AccessToReactiveMask())
+        if (currentFeature->reactiveMask)
         {
             ImGui::BeginDisabled(config->DisableReactiveMask.value_or(false));
 
@@ -2630,12 +2647,12 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
         }
     }
 
-    if (currentFeature != nullptr && !currentFeature->IsFrozen())
+    if (currentFeature && !currentFeature->frozen)
     {
-        const bool usesDlssd = currentFeature->GetUpscalerType() == Upscaler::DLSSD;
+        const bool usesDlssd = currentFeature->backend == Upscaler::DLSSD;
 
         // Dx11 with Dx12
-        if (state.api == DX11 && currentFeature->IsWithDx12())
+        if (state.api == DX11 && currentFeature->withDx12)
         {
             ImGui::Spacing();
             if (auto ch = ScopedCollapsingHeader("Dx11 with Dx12 Settings"); ch.IsHeaderOpen())
@@ -2652,7 +2669,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             }
         }
 
-        if (state.api == Vulkan && currentFeature->IsWithDx12())
+        if (state.api == Vulkan && currentFeature->withDx12)
         {
             ImGui::Spacing();
             if (auto ch = ScopedCollapsingHeader("Vulkan with Dx12 Settings"); ch.IsHeaderOpen())
@@ -2771,7 +2788,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                     MARK_ALL_BACKENDS_CHANGED();
                 }
 
-                auto majorFsrVersion = currentFeature->Version().major;
+                auto majorFsrVersion = currentFeature->version.major;
 
                 if (majorFsrVersion >= 4)
                 {
@@ -2903,12 +2920,12 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                     }
                 }
 
-                if (currentFeature->Version() >= feature_version { 3, 1, 1 } &&
-                    currentFeature->Version() < feature_version { 4, 0, 0 })
+                if (currentFeature->version >= feature_version { 3, 1, 1 } &&
+                    currentFeature->version < feature_version { 4, 0, 0 })
                 {
                     ImGui::Spacing();
 
-                    if (currentFeature != nullptr)
+                    if (currentFeature)
                     {
                         ImGui::Text("FSR 3.1 Presets:");
 
@@ -2918,9 +2935,9 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                         if (ImGui::Button("Stability"))
                         {
                             auto const scaleRatioX =
-                                (float) currentFeature->TargetWidth() / (float) currentFeature->RenderWidth();
+                                (float) currentFeature->targetWidth / (float) currentFeature->renderWidth;
                             auto const scaleRatioY =
-                                (float) currentFeature->TargetHeight() / (float) currentFeature->RenderHeight();
+                                (float) currentFeature->targetHeight / (float) currentFeature->renderHeight;
                             auto const scaleRatio = std::max(scaleRatioX, scaleRatioY);
 
                             config->FsrVelocity = 0.5f;
@@ -2939,9 +2956,9 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                         if (ImGui::Button("Motion"))
                         {
                             auto const scaleRatioX =
-                                (float) currentFeature->TargetWidth() / (float) currentFeature->RenderWidth();
+                                (float) currentFeature->targetWidth / (float) currentFeature->renderWidth;
                             auto const scaleRatioY =
-                                (float) currentFeature->TargetHeight() / (float) currentFeature->RenderHeight();
+                                (float) currentFeature->targetHeight / (float) currentFeature->renderHeight;
                             auto const scaleRatio = std::max(scaleRatioX, scaleRatioY);
 
                             config->FsrVelocity = 1.0f;
@@ -2985,7 +3002,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                                        "Lower values are more stable with ghosting\n"
                                        "Higher values are more pixelly, but less ghosting");
 
-                        if (currentFeature->Version() >= feature_version { 3, 1, 4 })
+                        if (currentFeature->version >= feature_version { 3, 1, 4 })
                         {
                             // Reactive Scale
                             float reactiveScale = config->FsrReactiveScale.value_or_default();
@@ -3036,7 +3053,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
         // DLSS -----------------
         if ((config->DLSSEnabled.value_or_default() && currentBackend == Upscaler::DLSS &&
-             currentFeature->Version().major > 2) ||
+             currentFeature->version.major > 2) ||
             usesDlssd)
         {
 
@@ -3070,7 +3087,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                                "Press apply after enable/disable");
 
                 /*
-                auto currentPresetIndex = GetPresetIndex(currentFeature, true);
+                auto currentPresetIndex = GetPresetIndex(*currentFeature, true);
 
                 if (currentPresetIndex == 0)
                     ImGui::Text("Current Preset: Default");
@@ -3097,7 +3114,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                                "Press Apply after enable/disable");
 
                 /*
-                auto currentPresetIndex = GetPresetIndex(currentFeature, false);
+                auto currentPresetIndex = GetPresetIndex(*currentFeature, false);
 
                 if (currentPresetIndex == 0)
                     ImGui::Text("Current Preset: Default");
@@ -3184,14 +3201,39 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     }
 }
 
+namespace
+{
+class ScopedStatusWrap
+{
+  public:
+    explicit ScopedStatusWrap(float menuScale)
+    {
+        ImGui::PushTextWrapPos(
+            MenuLayout::StatusWrapPosX(ImGui::GetCursorPosX(), ImGui::GetContentRegionAvail().x, menuScale));
+    }
+    ~ScopedStatusWrap() { ImGui::PopTextWrapPos(); }
+    ScopedStatusWrap(const ScopedStatusWrap&) = delete;
+    ScopedStatusWrap& operator=(const ScopedStatusWrap&) = delete;
+};
+void StatusTextWrapped(float menuScale, const char* fmt, ...)
+{
+    ScopedStatusWrap wrap { menuScale };
+    va_list args;
+    va_start(args, fmt);
+    ImGui::TextV(fmt, args);
+    va_end(args);
+}
+} // namespace
+
 void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 {
+    const float menuScale = ctx.menuResScale;
     auto& state = ctx.state;
     auto config = ctx.config;
     auto& primaryGpu = *ctx.primaryGpu;
     bool external = config->ExternalFrameGeneration.value_or_default();
     const bool ampereActive = config->FGDLSSGAmpereMfgUnlock.value_or_default();
-    const bool xeActive = config->XeMfgUnlock.value_or_default();
+    const bool xeActive = XeMfgLoader::EnabledForSession();
     const bool onLinux = state.isRunningOnLinux || primaryGpu.usesVkd3dProton;
     const bool isNvidia = primaryGpu.vendorId == VendorId::Nvidia;
     const int configuredFrames = config->FGDLSSGAmpereMfgMaxFrames.value_or_default();
@@ -3219,7 +3261,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                        "\nDoes not install an unlocker or enable FG in unsupported games.");
     }
     if (external != state.externalFrameGeneration && !ampereFallbackToFsrFg)
-        ImGui::TextWrapped("Save Settings and restart to change frame-generation ownership.");
+        StatusTextWrapped(menuScale, "Save Settings and restart to change frame-generation ownership.");
 
     auto& menuResScale = ctx.menuResScale;
 
@@ -3283,20 +3325,22 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
         const auto status = MfgUnlock::LastStatus();
         if (adaUnlock != adaEnabledForSession)
-            ImGui::TextWrapped("Save Settings and restart to apply this change.");
+            StatusTextWrapped(menuScale, "Save Settings and restart to apply this change.");
         else if (!status.ModuleFound)
-            ImGui::TextWrapped("Waiting for DLSSG to load.");
+            StatusTextWrapped(menuScale, "Waiting for DLSSG to load.");
         else if (status.AdvertiseMatched && status.ValidateMatched)
         {
             if (status.KernelsRewritten > 0)
-                ImGui::TextWrapped("DLSSG %s: RTX 40 MFG unlock applied with Blackwell kernels (%u containers).",
-                                   status.SnippetVersion.c_str(), status.KernelsRewritten);
+                StatusTextWrapped(menuScale,
+                                  "DLSSG %s: RTX 40 MFG unlock applied with Blackwell kernels (%u containers).",
+                                  status.SnippetVersion.c_str(), status.KernelsRewritten);
             else
-                ImGui::TextWrapped("DLSSG %s: RTX 40 MFG unlock applied (stock Ada kernels).",
-                                   status.SnippetVersion.c_str());
+                StatusTextWrapped(menuScale, "DLSSG %s: RTX 40 MFG unlock applied (stock Ada kernels).",
+                                  status.SnippetVersion.c_str());
         }
         else
-            ImGui::TextWrapped("DLSSG %s: unlock unavailable for this runtime.", status.SnippetVersion.c_str());
+            StatusTextWrapped(menuScale, "DLSSG %s: unlock unavailable for this runtime.",
+                              status.SnippetVersion.c_str());
     }
 #endif
 
@@ -3381,18 +3425,21 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
             {
                 // Status display
                 if (!status.ErrorMessage.empty())
+                {
+                    ScopedStatusWrap wrap { menuScale };
                     ImGui::TextColored(toneMapColor(ImVec4(1.f, 0.4f, 0.4f, 1.f)), "Error: %s",
                                        status.ErrorMessage.c_str());
+                }
                 else
                 {
                     std::string routerStr = AmpereMfgLoader::ResolveRouter();
                     std::string liveStr =
                         status.LiveControlActive ? "active" : (status.LiveControlSupported ? "ready" : "n/a");
                     const std::string& modStr = status.ModName.empty() ? "sdli1995" : status.ModName;
-                    ImGui::TextWrapped("Mod: %s | DLL: %s | Router: %s | INI: %s | Loaded: %s | Live: %s",
-                                       modStr.c_str(), status.DllFound ? "found" : "missing", routerStr.c_str(),
-                                       status.IniWritten ? "written" : "not written", status.DllLoaded ? "yes" : "no",
-                                       liveStr.c_str());
+                    StatusTextWrapped(menuScale, "Mod: %s | DLL: %s | Router: %s | INI: %s | Loaded: %s | Live: %s",
+                                      modStr.c_str(), status.DllFound ? "found" : "missing", routerStr.c_str(),
+                                      status.IniWritten ? "written" : "not written", status.DllLoaded ? "yes" : "no",
+                                      liveStr.c_str());
                 }
             }
 
@@ -3650,7 +3697,8 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
         // Mutual exclusion: disable if Ada or Ampere is already active
         const bool adaActive = config->FGDLSSGAdaMfgUnlock.value_or_default();
-        const bool disableXeMfg = adaActive || ampereActive;
+        const bool externalActive = config->ExternalFrameGeneration.value_or_default();
+        const bool disableXeMfg = !xeUnlock && (adaActive || ampereActive || externalActive);
 
         if (disableXeMfg)
         {
@@ -3664,8 +3712,10 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
             }
             else
             {
-                ShowHelpMarker("Disabled because the Ampere (SM86) MFG unlock is active.\n"
-                               "Disable AmpereMfgUnlock first, Save Settings and restart.");
+                ShowHelpMarker(externalActive ? "Disabled because external frame generation is selected.\n"
+                                                "Disable External first, Save Settings and restart."
+                                              : "Disabled because the Ampere (SM86) MFG unlock is active.\n"
+                                                "Disable AmpereMfgUnlock first, Save Settings and restart.");
             }
         }
         else
@@ -3696,6 +3746,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
             // Status display
             if (!status.ErrorMessage.empty())
             {
+                ScopedStatusWrap wrap { menuScale };
                 ImGui::TextColored(toneMapColor(ImVec4(1.f, 0.4f, 0.4f, 1.f)), "Error: %s",
                                    status.ErrorMessage.c_str());
             }
@@ -3707,8 +3758,8 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                     status.Applied
                         ? "active (5/5)"
                         : (status.PatchesApplied > 0 ? (std::to_string(status.PatchesApplied) + "/5") : "not applied");
-                ImGui::TextWrapped("DLL: %s | Patches: %s | Pacing: %s", status.ModuleFound ? "found" : "missing",
-                                   patchStr.c_str(), pacingStr.c_str());
+                StatusTextWrapped(menuScale, "DLL: %s | Patches: %s | Pacing: %s",
+                                  status.ModuleFound ? "found" : "missing", patchStr.c_str(), pacingStr.c_str());
             }
 
             if (status.HasPresentTelemetry)
@@ -3777,8 +3828,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                 "2 = 3X FG (2 generated frames)\n"
                 "3 = 4X FG (3 generated frames, default)\n"
                 "4 = 5X FG (4 generated frames)\n"
-                "5 = 6X FG (5 generated frames)\n"
-                "Save Settings and restart after changing.");
+                "5 = 6X FG (5 generated frames)");
 
             bool fgDV = config->FGXeFGDebugView.value_or_default();
             if (ImGui::Checkbox("Debug Markers (Corners)##xemfg", &fgDV))
@@ -3940,7 +3990,11 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                     ImGui::TextColored(ImVec4(0.9f, 0.7f, 0.2f, 1.0f), "Pending Restart (Swapchain not bound)");
                 }
                 ImGui::SameLine();
-                ImGui::TextDisabled("(%s)", wstring_to_string(nvSmoothStatus.LoadedDllPath).c_str());
+                ImGui::TextDisabled(
+                    "(%s)", wstring_to_string(std::filesystem::path(nvSmoothStatus.LoadedDllPath).filename().wstring())
+                                .c_str());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", wstring_to_string(nvSmoothStatus.LoadedDllPath).c_str());
             }
             else if (fgConflict)
             {
@@ -3960,6 +4014,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
             }
             else if (!nvSmoothStatus.ErrorMessage.empty())
             {
+                ScopedStatusWrap wrap { menuScale };
                 ImGui::TextColored(ImVec4(0.9f, 0.2f, 0.2f, 1.0f), "%s", nvSmoothStatus.ErrorMessage.c_str());
             }
             else
@@ -3973,19 +4028,22 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     if (state.externalFrameGeneration || ampereFallbackToFsrFg || xeActive)
     {
         if (state.externalFrameGeneration)
-            ImGui::TextWrapped("External FG is active. Set the multiplier in the game or unlocker, not OptiScaler.");
+            StatusTextWrapped(menuScale,
+                              "External FG is active. Set the multiplier in the game or unlocker, not OptiScaler.");
         else if (ampereFallbackToFsrFg)
         {
             const std::string fallbackType =
                 AmpereMfgLoader::ResolveFallbackFgType(config->FGDLSSGAmpereMfgLinuxFallbackType.value_or("fsrfg"));
             const char* fallbackTypeName = (fallbackType == "xefg") ? "XeFG" : "FSR FG";
-            ImGui::TextWrapped("Linux FG Fallback is active (%s). Multiplier is controlled via Max Generated Frames "
-                               "above or in-game settings.",
-                               fallbackTypeName);
+            StatusTextWrapped(menuScale,
+                              "Linux FG Fallback is active (%s). Multiplier is controlled via Max Generated Frames "
+                              "above or in-game settings.",
+                              fallbackTypeName);
         }
         else if (xeActive)
         {
-            ImGui::TextWrapped(
+            StatusTextWrapped(
+                menuScale,
                 "Intel XeMFG is active. Multiplier is controlled via the Intel Xe Multi-Frame Generation (XeMFG) "
                 "section above or in-game settings.");
         }
@@ -4271,12 +4329,14 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
         if (!dlssgInputOrOutput && StreamlineHooks::dlssgOptionsPending())
         {
-            ImGui::TextWrapped("DLSSG override pending: waiting for the game's next options update. "
-                               "If it stays pending, toggle frame generation in the game's settings.");
+            StatusTextWrapped(menuScale, "DLSSG override pending: waiting for the game's next options update. "
+                                         "If it stays pending, toggle frame generation in the game's settings.");
         }
 
+        const bool dlssgRatioComboShown = MenuLayout::ShowsDlssgRatioCombo(
+            state.dlssgMfgMax.has_value(), state.dlssgMfgMax.value_or(0), dlssgInputOrOutput);
         ImGui::BeginDisabled(state.dlssgGameDMFGSupported && config->FGDLSSGOverrideForceDMFG.value_or_default());
-        if (state.dlssgMfgMax.has_value() && state.dlssgMfgMax.value() >= 1 && !dlssgInputOrOutput)
+        if (dlssgRatioComboShown)
         {
             auto maxInterpolationCount = state.dlssgMfgMax.value();
 
@@ -4356,9 +4416,10 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
         ImGui::EndDisabled();
 
-        if (!dlssgInputOrOutput)
+        if (MenuLayout::ShowsDlssgDmfgControls(state.dlssgMfgMax.has_value(), dlssgInputOrOutput))
         {
-            ImGui::SameLine(0.0f, 16.0f);
+            if (dlssgRatioComboShown)
+                ImGui::SameLine(0.0f, 16.0f);
 
             const bool canEnableNativeDMFG =
                 state.dlssgGameDMFGSupported || (state.streamlineVersion >= feature_version { 2, 11, 0 });
@@ -4619,7 +4680,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         state.currentFGSwapchain != nullptr)
     {
         if (state.activeFgInput != FGInput::Upscaler ||
-            (currentFeature != nullptr && !currentFeature->IsFrozen()) && FfxApiProxy::IsFGReady())
+            (currentFeature && !currentFeature->frozen) && FfxApiProxy::IsFGReady())
         {
             ImGui::SeparatorText("Frame Generation (FSR FG)");
 
@@ -4866,7 +4927,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         }
     }
 
-    const bool xeMfgActive = config->XeMfgUnlock.value_or_default();
+    const bool xeMfgActive = XeMfgLoader::EnabledForSession();
 
     // XeFG controls
     if (xeMfgActive && state.activeFgOutput == FGOutput::XeFG)
@@ -4884,8 +4945,8 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         bool ignoreChecks = config->FGXeFGIgnoreInitChecks.value_or_default();
 
         bool nativeAA = false;
-        if (state.activeFgInput == FGInput::Upscaler && currentFeature != nullptr)
-            nativeAA = currentFeature->RenderWidth() == currentFeature->DisplayWidth();
+        if (state.activeFgInput == FGInput::Upscaler && currentFeature)
+            nativeAA = currentFeature->renderWidth == currentFeature->displayWidth;
 
         const bool correctMVs = fgOutput->IsLowResMV() || nativeAA ||
                                 (State::Instance().gameQuirks & GameQuirk::ForceFGRenderSizeMVs) || ignoreChecks;
@@ -5212,7 +5273,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
     {
         SeparatorWithHelpMarker("Frame Generation (OptiFG)", "Using upscaler data for FG");
 
-        if (currentFeature != nullptr && !currentFeature->IsFrozen() &&
+        if (currentFeature && !currentFeature->frozen &&
             ((state.activeFgOutput == FGOutput::FSRFG && FfxApiProxy::IsFGReady()) ||
              (state.activeFgOutput == FGOutput::XeFG && XeFGProxy::Module() != nullptr) ||
              (state.activeFgOutput == FGOutput::DLSSG && StreamlineProxy::Module() != nullptr)))
@@ -5489,7 +5550,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 ImGui::Spacing();
             }
         }
-        else if (currentFeature == nullptr || currentFeature->IsFrozen())
+        else if (!currentFeature || currentFeature->frozen)
         {
             ImGui::Text("Upscaler is not active"); // Probably never will be visible
         }
@@ -5878,10 +5939,10 @@ void MenuCommon::RenderFsrCommonSettings(RenderMenuContext& ctx)
     auto config = ctx.config;
     auto& currentFeature = ctx.currentFeature;
 
-    if (currentFeature != nullptr && !currentFeature->IsFrozen())
+    if (currentFeature && !currentFeature->frozen)
     {
         // FSR Common -----------------
-        if (currentFeature != nullptr && !currentFeature->IsFrozen() &&
+        if (currentFeature && !currentFeature->frozen &&
             (state.activeFgOutput == FGOutput::FSRFG || IsFsr(currentBackend)))
         {
             SeparatorWithHelpMarker("FSR Common Settings", "Affects both FSR-FG & Upscalers");
@@ -5987,7 +6048,10 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
         static std::string currentMethod {};
         LowLatencyMode fakenvapiMode = {};
-        if (state.reflexLimitsFps)
+        const bool limitAvailable = FrameLimitPolicy::AppliesInMode(state.externalFrameGeneration);
+        if (!limitAvailable)
+            currentMethod = FrameLimitPolicy::ExternalModeMethod;
+        else if (state.reflexLimitsFps)
         {
             fakenvapiMode = fakenvapi::getCurrentMode();
 
@@ -6043,6 +6107,12 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
             ImGui::Spacing();
         }
 
+        if (!limitAvailable)
+        {
+            ImGui::TextColored(toneMapColor(ImVec4(1.f, 0.8f, 0.f, 1.f)), "%s", FrameLimitPolicy::ExternalModeMessage);
+            ImGui::Spacing();
+        }
+        ImGui::BeginDisabled(!limitAvailable);
         // set initial value
         if (std::isinf(_limitFps))
             _limitFps = config->FramerateLimit.value_or_default();
@@ -6062,6 +6132,7 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
             config->FramerateLimit = _limitFps;
         }
 
+        ImGui::EndDisabled();
         ImGui::Spacing();
         if (auto ch = ScopedCollapsingHeader("VRR Frame Cap Calculator"); ch.IsHeaderOpen())
         {
@@ -6085,11 +6156,13 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
             ImGui::SameLine(0.0f, 16.0f);
 
+            ImGui::BeginDisabled(!limitAvailable);
             if (ImGui::Button("Set as FPS Limit"))
             {
                 _limitFps = frameCap;
                 config->FramerateLimit = _limitFps;
             }
+            ImGui::EndDisabled();
         }
     }
 }
@@ -6286,7 +6359,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
     bool rcasEnabled = false;
 
-    if (currentFeature != nullptr && !currentFeature->IsFrozen())
+    if (currentFeature && !currentFeature->frozen)
     {
         // SHARPNESS -----------------------------
         ImGui::SeparatorText("Sharpness");
@@ -6296,7 +6369,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         {
             config->OverrideSharpness = overrideSharpness;
 
-            if (currentBackend == Upscaler::DLSS && currentFeature->Version().major < 3)
+            if (currentBackend == Upscaler::DLSS && currentFeature->version.major < 3)
             {
                 state.newBackend = currentBackend;
                 MARK_ALL_BACKENDS_CHANGED();
@@ -6307,7 +6380,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
         ImGui::SameLine(0.0f, 16.0f * menuResScale);
 
-        float featuresCurrentSharpness = currentFeature->Sharpness();
+        float featuresCurrentSharpness = currentFeature->sharpness;
         if (featuresCurrentSharpness > 0.0f)
             ImGui::TextDisabled("(Current sharpness: %.3f)", featuresCurrentSharpness);
         else
@@ -6328,7 +6401,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
             // xess or dlss version >= 2.5.1
             constexpr feature_version requiredDlssVersion = { 2, 5, 1 };
             rcasEnabled = (currentBackend == Upscaler::XeSS ||
-                           (currentBackend == Upscaler::DLSS && currentFeature->Version() >= requiredDlssVersion));
+                           (currentBackend == Upscaler::DLSS && currentFeature->version >= requiredDlssVersion));
 
             ImGui::Spacing();
             ImGui::Spacing();
@@ -6420,7 +6493,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                                    "Recommended for LDR pipelines; optional for HDR depending on tone-mapping.\n\n"
                                    "When not set OptiScaler controls it via upscalers HDR flag");
 
-                    if (currentFeature->DepthLinear())
+                    if (currentFeature->depthLinear)
                     {
                         float depthBias = config->DADepthBias.value_or(0.0015f);
                         if (ImGui::SliderFloat("Depth Bias", &depthBias, 0.005f, 0.03f, "%.4f"))
@@ -6611,14 +6684,14 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 config->QualityRatio_UltraPerformance = qUp;
         }
 
-        if (currentFeature != nullptr && !currentFeature->IsFrozen())
+        if (currentFeature && !currentFeature->frozen)
         {
             // OUTPUT SCALING -----------------------------
             // if (state.api == DX12 || state.api == DX11)
             {
                 // if motion vectors are not display size
-                ImGui::BeginDisabled(!currentFeature->LowResMV() &&
-                                     currentFeature->RenderWidth() != currentFeature->DisplayWidth());
+                ImGui::BeginDisabled(!currentFeature->lowResMV &&
+                                     currentFeature->renderWidth != currentFeature->displayWidth);
 
                 ImGui::SeparatorText("Output Scaling");
 
@@ -6632,7 +6705,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 }
 
                 ImGui::BeginDisabled((currentBackend == Upscaler::XeSS || currentBackend == Upscaler::DLSS) &&
-                                     currentFeature->RenderWidth() > currentFeature->DisplayWidth());
+                                     currentFeature->renderWidth > currentFeature->displayWidth);
                 ImGui::Checkbox("Enable", &_ssEnabled);
                 ImGui::EndDisabled();
 
@@ -6703,7 +6776,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
                     config->OutputScalingDownscaler = _ssDownsampler;
 
-                    const bool usesDlssd = currentFeature->GetUpscalerType() == Upscaler::DLSSD;
+                    const bool usesDlssd = currentFeature->backend == Upscaler::DLSSD;
                     if (usesDlssd)
                         state.newBackend = Upscaler::DLSSD;
                     else
@@ -6713,19 +6786,19 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 }
                 ImGui::EndDisabled();
 
-                ImGui::BeginDisabled(!_ssEnabled || currentFeature->RenderWidth() > currentFeature->DisplayWidth());
+                ImGui::BeginDisabled(!_ssEnabled || currentFeature->renderWidth > currentFeature->displayWidth);
                 ImGui::SliderFloat("Ratio", &_ssRatio, 0.5f, 3.0f, "%.2f");
                 ImGui::EndDisabled();
 
-                if (currentFeature != nullptr && !currentFeature->IsFrozen())
+                if (currentFeature && !currentFeature->frozen)
                 {
                     ImGui::Text("Output Scaling is %s, Target Res: %dx%d (%.2f)\nJitter Count: %d",
                                 config->OutputScalingEnabled.value_or_default() ? "ENABLED" : "DISABLED",
-                                (uint32_t) (currentFeature->DisplayWidth() * _ssRatio),
-                                (uint32_t) (currentFeature->DisplayHeight() * _ssRatio),
-                                ((float) currentFeature->DisplayWidth() * _ssRatio) /
-                                    (float) currentFeature->RenderWidth(),
-                                currentFeature->JitterCount());
+                                (uint32_t) (currentFeature->displayWidth * _ssRatio),
+                                (uint32_t) (currentFeature->displayHeight * _ssRatio),
+                                ((float) currentFeature->displayWidth * _ssRatio) /
+                                    (float) currentFeature->renderWidth,
+                                currentFeature->jitterCount);
                 }
 
                 ImGui::EndDisabled();
@@ -6742,7 +6815,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
             bool autoExposureDisabled = state.api == API::DX11 && currentBackend == Upscaler::XeSS;
             ImGui::BeginDisabled(autoExposureDisabled);
 
-            if (bool autoExposure = currentFeature->AutoExposure(); ImGui::Checkbox("Auto Exposure", &autoExposure))
+            if (bool autoExposure = currentFeature->autoExposure; ImGui::Checkbox("Auto Exposure", &autoExposure))
             {
                 config->AutoExposure = autoExposure;
                 ReInitUpscaler();
@@ -6755,12 +6828,12 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
             ImGui::EndDisabled();
 
             ImGui::TableNextColumn();
-            auto accessToReactiveMask = currentFeature->AccessToReactiveMask();
+            auto accessToReactiveMask = currentFeature->reactiveMask;
             ImGui::BeginDisabled(!accessToReactiveMask);
 
             bool canUseReactiveMask =
                 accessToReactiveMask && currentBackend != Upscaler::DLSS &&
-                (currentBackend != Upscaler::XeSS || currentFeature->Version() >= feature_version { 2, 0, 1 });
+                (currentBackend != Upscaler::XeSS || currentFeature->version >= feature_version { 2, 0, 1 });
 
             bool disableReactiveMask = config->DisableReactiveMask.value_or(!canUseReactiveMask);
 
@@ -6795,7 +6868,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 if (ImGui::BeginTable("init2", 2, ImGuiTableFlags_SizingStretchProp))
                 {
                     ImGui::TableNextColumn();
-                    if (bool depth = currentFeature->DepthInverted(); ImGui::Checkbox("Depth Inverted", &depth))
+                    if (bool depth = currentFeature->depthInverted; ImGui::Checkbox("Depth Inverted", &depth))
                     {
                         config->DepthInverted = depth;
                         ReInitUpscaler();
@@ -6804,7 +6877,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ShowHelpMarker("You shouldn't need to change it");
 
                     ImGui::TableNextColumn();
-                    if (bool hdr = currentFeature->IsHdr(); ImGui::Checkbox("HDR", &hdr))
+                    if (bool hdr = currentFeature->hdr; ImGui::Checkbox("HDR", &hdr))
                     {
                         config->HDR = hdr;
                         ReInitUpscaler();
@@ -6813,7 +6886,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ShowHelpMarker("Might help with purple hue in some games");
 
                     ImGui::TableNextColumn();
-                    if (bool mv = !currentFeature->LowResMV(); ImGui::Checkbox("Display Res. MV", &mv))
+                    if (bool mv = !currentFeature->lowResMV; ImGui::Checkbox("Display Res. MV", &mv))
                     {
                         config->DisplayResolution = mv;
 
@@ -6833,7 +6906,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
                     ImGui::TableNextColumn();
 
-                    if (bool jitter = currentFeature->JitteredMV(); ImGui::Checkbox("Jitter Cancellation", &jitter))
+                    if (bool jitter = currentFeature->jitteredMV; ImGui::Checkbox("Jitter Cancellation", &jitter))
                     {
                         config->JitterCancellation = jitter;
                         ReInitUpscaler();
@@ -6845,7 +6918,7 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ImGui::EndTable();
                 }
 
-                if (currentFeature->AccessToReactiveMask() && currentBackend != Upscaler::DLSS)
+                if (currentFeature->reactiveMask && currentBackend != Upscaler::DLSS)
                 {
                     ImGui::BeginDisabled(config->DisableReactiveMask.value_or(currentBackend == Upscaler::XeSS));
 
@@ -6987,7 +7060,7 @@ void MenuCommon::RenderAdvancedSettings(RenderMenuContext& ctx)
         ScopedIndent indent {};
         ImGui::Spacing();
 
-        if (currentFeature != nullptr && !currentFeature->IsFrozen())
+        if (currentFeature && !currentFeature->frozen)
         {
             bool extendedLimits = config->ExtendedLimits.value_or_default();
             if (ImGui::Checkbox("Enable Extended Limits", &extendedLimits))
@@ -7026,7 +7099,7 @@ void MenuCommon::RenderAdvancedSettings(RenderMenuContext& ctx)
         }
 
         // Non-DLSS hotfixes -----------------------------
-        if (currentFeature != nullptr && !currentFeature->IsFrozen() && currentBackend != Upscaler::DLSS)
+        if (currentFeature && !currentFeature->frozen && currentBackend != Upscaler::DLSS)
         {
             // BARRIERS -----------------------------
             ImGui::Spacing();
@@ -7128,9 +7201,9 @@ void MenuCommon::RenderThemeSettings(RenderMenuContext& ctx)
 
         bool lightTheme = config->LightTheme.value_or_default();
 
-        const ImVec4 bgDark = lightTheme ? ImVec4(0.80f, 0.82f, 0.86f, 1.00f) : ImVec4(0.09f, 0.09f, 0.10f, 1.00f);
-        const ImVec4 bgMid = lightTheme ? ImVec4(0.89f, 0.91f, 0.95f, 1.00f) : ImVec4(0.11f, 0.11f, 0.12f, 1.00f);
-        const ImVec4 bgLight = lightTheme ? ImVec4(0.96f, 0.97f, 0.99f, 1.00f) : ImVec4(0.14f, 0.14f, 0.15f, 1.00f);
+        const ImVec4 bgDark = lightTheme ? ImVec4(0.80f, 0.82f, 0.86f, 1.00f) : ImVec4(0.067f, 0.082f, 0.110f, 1.00f);
+        const ImVec4 bgMid = lightTheme ? ImVec4(0.89f, 0.91f, 0.95f, 1.00f) : ImVec4(0.090f, 0.114f, 0.149f, 1.00f);
+        const ImVec4 bgLight = lightTheme ? ImVec4(0.96f, 0.97f, 0.99f, 1.00f) : ImVec4(0.125f, 0.176f, 0.259f, 1.00f);
 
         auto Mix = [](const ImVec4& a, const ImVec4& b, float t, float alpha = 1.0f)
         { return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, alpha); };
@@ -7332,15 +7405,12 @@ void MenuCommon::RenderThemeSettings(RenderMenuContext& ctx)
             ImGui::PopStyleColor(3);
         }
 
-        float accentColor[3] = { config->MenuAccentColorR.value_or_default(),
-                                 config->MenuAccentColorG.value_or_default(),
-                                 config->MenuAccentColorB.value_or_default() };
-
-        if (ImGui::ColorEdit3("Custom Accent Color", accentColor))
+        auto accentColor = EffectiveMenuAccent(*config);
+        if (ImGui::ColorEdit3("Custom Accent Color", &accentColor.x))
         {
-            config->MenuAccentColorR = accentColor[0];
-            config->MenuAccentColorG = accentColor[1];
-            config->MenuAccentColorB = accentColor[2];
+            config->MenuAccentColorR = accentColor.x;
+            config->MenuAccentColorG = accentColor.y;
+            config->MenuAccentColorB = accentColor.z;
             ApplyThemeStyle();
         }
 
@@ -7644,7 +7714,7 @@ void MenuCommon::RenderUpscalerInputsSettings(RenderMenuContext& ctx)
 
     // UPSCALER INPUTS -----------------------------
     ImGui::Spacing();
-    auto uiStateOpen = currentFeature == nullptr || currentFeature->IsFrozen();
+    auto uiStateOpen = !currentFeature || currentFeature->frozen;
     if (auto ch = ScopedCollapsingHeader("Upscaler Inputs", uiStateOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0);
         ch.IsHeaderOpen())
     {
@@ -7802,7 +7872,7 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
 
         // MIPMAP BIAS & Anisotropy -----------------------------
         ImGui::Spacing();
-        if (auto ch = ScopedCollapsingHeader("Mipmap Bias", (currentFeature == nullptr || currentFeature->IsFrozen())
+        if (auto ch = ScopedCollapsingHeader("Mipmap Bias", (!currentFeature || currentFeature->frozen)
                                                                 ? ImGuiTreeNodeFlags_DefaultOpen
                                                                 : 0);
             ch.IsHeaderOpen())
@@ -7888,7 +7958,7 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
             }
             ImGui::EndDisabled();
 
-            if (currentFeature != nullptr && !currentFeature->IsFrozen())
+            if (currentFeature && !currentFeature->frozen)
             {
                 ImGui::SameLine(0.0f, 6.0f);
 
@@ -7925,7 +7995,7 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
         ImGui::Spacing();
         if (auto ch = ScopedCollapsingHeader(
                 "Anisotropic Filtering",
-                (currentFeature == nullptr || currentFeature->IsFrozen()) ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+                (!currentFeature || currentFeature->frozen) ? ImGuiTreeNodeFlags_DefaultOpen : 0);
             ch.IsHeaderOpen())
         {
             ScopedIndent indent {};
@@ -8011,43 +8081,73 @@ void MenuCommon::RenderKeybindSettings(RenderMenuContext& ctx)
         fgEnable.Render(config->FGShortcutKey);
         dlssNrToggle.Render(config->DlssNrToggleKey);
     }
+    else
+        capturingKey = 0;
 }
 
-void MenuCommon::RenderMainMenuTable(RenderMenuContext& ctx)
+void MenuCommon::RenderWorkspace(RenderMenuContext& ctx)
 {
-    if (ImGui::BeginTable("main", 2, ImGuiTableFlags_SizingStretchSame))
+    using MenuWorkspace::Page;
+    auto* storage = ImGui::GetStateStorage();
+    const auto selectionId = ImGui::GetID("##WorkspacePage");
+    Page page = static_cast<Page>(storage->GetInt(selectionId, static_cast<int>(Page::NeuralRendering)));
+    MenuWorkspace::Navigation(page);
+    storage->SetInt(selectionId, static_cast<int>(page));
+    if (page != Page::General)
+        capturingKey = 0;
+
+    const float footerHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
+    const float pageHeight = ImMax(1.0f, ImGui::GetContentRegionAvail().y - footerHeight);
+    ImGui::PushID(static_cast<int>(page));
+    if (ImGui::BeginChild("##PageContent", { 0.0f, pageHeight }, ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_HorizontalScrollbar))
     {
-        ImGui::TableNextColumn();
-
-        // Left column: active upscaler state, frame generation, FSR common, latency and fakenvapi controls.
-        RenderActiveUpscalerSettings(ctx);
-        RenderFrameGenerationSelection(ctx);
-        RenderFrameGenerationRuntimeSettings(ctx);
-        RenderFsrCommonSettings(ctx);
-        RenderFramerateSettings(ctx);
+        switch (page)
+        {
+        case Page::General:
+            RenderMainMenuHeaderMessages(ctx);
+            RenderMenuPreferences(ctx);
+            RenderThemeSettings(ctx);
+            RenderKeybindSettings(ctx);
+            break;
+        case Page::Upscaling:
+            RenderActiveUpscalerSettings(ctx);
+            RenderActiveImageSettings(ctx);
+            RenderFsrCommonSettings(ctx);
+            if (!ctx.currentFeature || !ctx.currentFeature->inited || ctx.currentFeature->frozen)
+                RenderMainMenuHeaderMessages(ctx);
+            break;
+        case Page::NeuralRendering:
+            DlssNr::RenderMenu(ctx.config, ctx.menuResScale);
+            break;
+        case Page::FrameGeneration:
+            RenderFrameGenerationSelection(ctx);
+            RenderFrameGenerationRuntimeSettings(ctx);
+            RenderFramerateSettings(ctx);
 #ifdef LOW_LATENCY_INPUTS
-        RenderLowLatencySettings(ctx);
+            RenderLowLatencySettings(ctx);
 #else
-        RenderFakenvapiSettings(ctx);
+            RenderFakenvapiSettings(ctx);
 #endif
-
-        ImGui::TableNextColumn();
-
-        // Right column: image quality, initialization, advanced options, appearance, overlay and input settings.
-        RenderActiveImageSettings(ctx);
-        DlssNr::RenderMenu(ctx.config, ctx.menuResScale);
-        RenderMagnifierSettings(ctx);
-        RenderQuirksSettings(ctx);
-        RenderAdvancedSettings(ctx);
-        RenderLoggingSettings(ctx);
-        RenderThemeSettings(ctx);
-        RenderFpsOverlaySettings(ctx);
-        RenderUpscalerInputsSettings(ctx);
-        RenderApiAndTextureSettings(ctx);
-        RenderKeybindSettings(ctx);
-
-        ImGui::EndTable();
+            break;
+        case Page::Advanced:
+            RenderUpscalerInputsSettings(ctx);
+            RenderApiAndTextureSettings(ctx);
+            RenderAdvancedSettings(ctx);
+            break;
+        case Page::Tools:
+            RenderMagnifierSettings(ctx);
+            break;
+        case Page::Diagnostics:
+            RenderMainMenuGraphs(ctx);
+            RenderQuirksSettings(ctx);
+            RenderLoggingSettings(ctx);
+            RenderFpsOverlaySettings(ctx);
+            break;
+        }
     }
+    ImGui::EndChild();
+    ImGui::PopID();
 }
 
 void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
@@ -8070,14 +8170,17 @@ void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
             ft.c_str(), [](void* rb, int idx) -> float
             { return static_cast<RingBuffer<float, plotWidth>*>(rb)->At(idx); }, &gFrameTimes, plotWidth);
 
-        if (currentFeature != nullptr && !currentFeature->IsFrozen())
+        if (currentFeature && !currentFeature->frozen)
         {
             ImGui::TableNextColumn();
             ImGui::Text("Upscaler");
 
             ImGui::SameLine();
             ImGui::TextDisabled("(?)");
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !state.detailedGpuTimes.empty())
+            std::vector<DetailedGpuTime> detailedGpuTimes;
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                detailedGpuTimes = state.WithCurrentFeature([&state](IFeature*) { return state.detailedGpuTimes; });
+            if (!detailedGpuTimes.empty())
             {
                 ImGui::BeginTooltip();
 
@@ -8086,7 +8189,7 @@ void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
                 {
                     bool hasExtra = false;
 
-                    for (auto& [name, time, includedInUpscalerTime] : state.detailedGpuTimes)
+                    for (auto& [name, time, includedInUpscalerTime] : detailedGpuTimes)
                     {
                         if (!includedInUpscalerTime)
                         {
@@ -8113,7 +8216,7 @@ void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
                         ImGui::TextDisabled("Extra shaders:");
                         ImGui::TableNextColumn();
                         ImGui::TextDisabled("");
-                        for (auto& [name, time, includedInUpscalerTime] : state.detailedGpuTimes)
+                        for (auto& [name, time, includedInUpscalerTime] : detailedGpuTimes)
                         {
                             if (includedInUpscalerTime)
                                 continue;
@@ -8152,32 +8255,31 @@ void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
     }
 }
 
-void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
+void MenuCommon::RenderMenuPreferences(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
     auto config = ctx.config;
-    auto& io = ctx.io;
     auto& currentFeature = ctx.currentFeature;
     auto& menuResScale = ctx.menuResScale;
 
-    // BOTTOM LINE ---------------
+    ImGui::SeparatorText("Display and menu");
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
-    if (currentFeature != nullptr && !currentFeature->IsFrozen())
+    if (currentFeature && !currentFeature->frozen)
     {
-        ImGui::Text("%dx%d -> %dx%d (%.1f) [%dx%d (%.1f)]", currentFeature->RenderWidth(),
-                    currentFeature->RenderHeight(), currentFeature->TargetWidth(), currentFeature->TargetHeight(),
-                    (float) currentFeature->TargetWidth() / (float) currentFeature->RenderWidth(),
-                    currentFeature->DisplayWidth(), currentFeature->DisplayHeight(),
-                    (float) currentFeature->DisplayWidth() / (float) currentFeature->RenderWidth());
+        ImGui::Text("%dx%d -> %dx%d (%.1f) [%dx%d (%.1f)]", currentFeature->renderWidth,
+                    currentFeature->renderHeight, currentFeature->targetWidth, currentFeature->targetHeight,
+                    (float) currentFeature->targetWidth / (float) currentFeature->renderWidth,
+                    currentFeature->displayWidth, currentFeature->displayHeight,
+                    (float) currentFeature->displayWidth / (float) currentFeature->renderWidth);
 
         ImGui::SameLine(0.0f, 4.0f);
 
-        ImGui::Text("%d", currentFeature->FrameCount());
+        ImGui::Text("%d", currentFeature->frameCount);
 
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::Spacing();
     }
 
     ImGui::PushItemWidth(100.0f * menuResScale);
@@ -8188,6 +8290,9 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
                                "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0" };
     // clang-format on
 
+    _selectedScale = config->MenuScale.has_value()
+                         ? std::clamp(static_cast<int>(std::lround(menuResScale * 10.0f)) - 4, 1, static_cast<int>(std::size(uiScales)) - 1)
+                         : 0;
     const char* selectedScaleName = uiScales[_selectedScale];
 
     if (ImGui::BeginCombo("Menu Scale", selectedScaleName))
@@ -8209,40 +8314,6 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
     }
 
     ImGui::PopItemWidth();
-
-    ImGui::SameLine(0.0f, 15.0f);
-
-    if (ImGui::Button("Save Settings"))
-        config->SaveIni();
-
-    ImGui::SameLine(0.0f, 6.0f);
-
-    if (ImGui::Button("Close"))
-    {
-        _isVisible = false;
-        hasGamepad = (io.BackendFlags | ImGuiBackendFlags_HasGamepad) > 0;
-        io.BackendFlags &= 30;
-        io.ConfigFlags = ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoKeyboard;
-
-        _showMipmapCalcWindow = false;
-        _showHudlessWindow = false;
-        io.MouseDrawCursor = false;
-        io.WantCaptureKeyboard = false;
-        io.WantCaptureMouse = false;
-    }
-
-    auto winSize = ImGui::GetWindowSize();
-    auto winPos = ImGui::GetWindowPos();
-
-    ImGui::SameLine();
-
-    auto textSize = ImGui::CalcTextSize("Open Wiki (?)");
-    auto& style = ImGui::GetStyle();
-    textSize.x += style.FramePadding.x * 2.0f;
-    textSize.x += style.ItemSpacing.x;
-
-    float avail = ImGui::GetContentRegionAvail().x;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - textSize.x);
 
     // Make button text underline
     if (ImGui::Button("Open Wiki"))
@@ -8266,25 +8337,30 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
         ImGui::Spacing();
     }
 
-    if (lastPosition.x < -900.0f || (lastPosition.x >= winPos.x - 1.0f && lastPosition.y >= winPos.y - 1.0f &&
-                                     lastPosition.x <= winPos.x + 1.0f && lastPosition.y <= winPos.y + 1.0f))
+}
+
+void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
+{
+    auto config = ctx.config;
+    auto& io = ctx.io;
+    if (ImGui::Button("Save Settings"))
+        config->SaveIni();
+
+    ImGui::SameLine(0.0f, 6.0f);
+
+    if (ImGui::Button("Close"))
     {
-        float posX;
-        float posY;
+        capturingKey = 0;
+        _isVisible = false;
+        hasGamepad = (io.BackendFlags | ImGuiBackendFlags_HasGamepad) > 0;
+        io.BackendFlags &= 30;
+        io.ConfigFlags = ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoKeyboard;
 
-        posX = ((float) io.DisplaySize.x - winSize.x) / 2.0f;
-        posY = ((float) io.DisplaySize.y - winSize.y) / 2.0f;
-
-        // don't position menu outside of screen
-        if (posX < 0.0 || posY < 0.0)
-        {
-            posX = 50;
-            posY = 50;
-        }
-
-        ImGui::SetWindowPos(ImVec2 { posX, posY });
-        lastPosition.x = posX;
-        lastPosition.y = posY;
+        _showMipmapCalcWindow = false;
+        _showHudlessWindow = false;
+        io.MouseDrawCursor = false;
+        io.WantCaptureKeyboard = false;
+        io.WantCaptureMouse = false;
     }
 }
 
@@ -8298,7 +8374,7 @@ void MenuCommon::RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags
     // ImGui::ShowMetricsWindow();
 
     // Mipmap calculation window
-    if (_showMipmapCalcWindow && currentFeature != nullptr && !currentFeature->IsFrozen() && currentFeature->IsInited())
+    if (_showMipmapCalcWindow && currentFeature && !currentFeature->frozen && currentFeature->inited)
     {
         auto posX = (io.DisplaySize.x - 450.0f) / 2.0f;
         auto posY = (io.DisplaySize.y - 200.0f) / 2.0f;
@@ -8310,12 +8386,12 @@ void MenuCommon::RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags
         {
             if (config->OutputScalingEnabled.value_or_default())
             {
-                _displayWidth = static_cast<uint32_t>(currentFeature->DisplayWidth() *
+                _displayWidth = static_cast<uint32_t>(currentFeature->displayWidth *
                                                       config->OutputScalingMultiplier.value_or_default());
             }
             else
             {
-                _displayWidth = currentFeature->DisplayWidth();
+                _displayWidth = currentFeature->displayWidth;
             }
 
             _renderWidth = static_cast<uint32_t>(_displayWidth / 3.0f);
@@ -8335,12 +8411,12 @@ void MenuCommon::RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags
                 {
                     if (config->OutputScalingEnabled.value_or_default())
                     {
-                        _displayWidth = static_cast<uint32_t>(currentFeature->DisplayWidth() *
+                        _displayWidth = static_cast<uint32_t>(currentFeature->displayWidth *
                                                               config->OutputScalingMultiplier.value_or_default());
                     }
                     else
                     {
-                        _displayWidth = currentFeature->DisplayWidth();
+                        _displayWidth = currentFeature->displayWidth;
                     }
                 }
 
@@ -8553,7 +8629,7 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
 
     // Overlay font
     if (config->UseHQFont.value_or_default())
-        ImGui::PushFontSize(std::round(menuResScale * fontSize));
+        ImGui::PushFontSize(std::round(menuResScale * menuFontSize));
 
     // If overlay is not visible frame needs to be inited
     if (!frameTimesCalculated)
@@ -8594,7 +8670,7 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
         style.MouseCursorScale = 1.0f;
         CopyMemory(style.Colors, styleold.Colors, sizeof(style.Colors)); // Restore colors
 
-        ImGui::SetNextWindowSize({ 1.0f, 1.0f });
+
     }
 
     // Main menu window
@@ -8605,21 +8681,28 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
                              (state.detectedQuirks.size() > 0) ? "(Q)" : "", state.isOptiPatcherSucceed ? "(OP)" : "");
     }
 
-    MenuViewport::ConstrainWindow(windowTitle.c_str());
-    if (ImGui::Begin(windowTitle.c_str(), NULL, flags))
+    MenuWorkspace::SetWindowBounds(windowTitle.c_str(), menuResScale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 16 * menuResScale, 12 * menuResScale });
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14 * menuResScale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10 * menuResScale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6 * menuResScale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 8 * menuResScale, 5 * menuResScale });
+    const auto workspaceFlags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize;
+    if (ImGui::Begin(windowTitle.c_str(), nullptr, workspaceFlags))
     {
-        // Header/status messages shown above the two-column settings table.
-        RenderMainMenuHeaderMessages(ctx);
+        if (!_showMipmapCalcWindow && !_showHudlessWindow && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
+            ImGui::SetWindowFocus();
+        if (ctx.currentFeature && !ctx.currentFeature->frozen)
+        {
+            currentBackend = ctx.currentFeature->backend;
+            currentBackendName = UpscalerDisplayName(currentBackend, state.api);
+        }
 
-        // Main two-column settings content.
-        RenderMainMenuTable(ctx);
-
-        // Diagnostics and footer actions below the settings table.
-        RenderMainMenuGraphs(ctx);
+        RenderWorkspace(ctx);
         RenderMainMenuBottomBar(ctx);
-
-        ImGui::End();
     }
+    ImGui::End();
+    ImGui::PopStyleVar(5);
 
     // Detached utility windows owned by the main menu.
     RenderMipmapBiasWindow(ctx, flags);
@@ -8645,12 +8728,13 @@ bool MenuCommon::RenderMenu(ImVec2 framebufferSize)
     RenderMenuContext ctx { State::Instance(), Config::Instance(), ImGui::GetIO() };
     ctx.framebufferSize = framebufferSize;
     ctx.now = Util::MillisecondsNow();
-    ctx.currentFeature = ctx.state.currentFeature;
 
     // 1) Collect timing and input state before any ImGui drawing.
     UpdateRenderTiming(ctx);
     UpdateMenuInputMode(ctx);
     HandleMenuShortcuts(ctx);
+    if (_isVisible || ctx.config->ShowFps.value_or_default())
+        ctx.currentFeature = ctx.state.ReadCurrentFeatureMenu();
 
     // 2) Prepare one-shot notifications and start a new ImGui frame only when needed.
     UpdateVersionAndStartupNotifications(ctx);
@@ -8673,6 +8757,59 @@ bool MenuCommon::RenderMenu(ImVec2 framebufferSize)
     return ctx.newFrame;
 }
 
+static ImFont* LoadMenuFontFile(ImFontAtlas* atlas, const std::filesystem::path& path, float size)
+{
+    size_t byteCount = 0;
+    void* data = ImFileLoadToMemory(wstring_to_string(path.wstring()).c_str(), "rb", &byteCount);
+    // AddFontFromMemoryTTF asserts on tiny files and takes a signed length.
+    if (!data || byteCount <= 100 || byteCount > std::numeric_limits<int>::max())
+    {
+        IM_FREE(data);
+        return nullptr;
+    }
+
+    ImFontConfig source;
+    const auto name = wstring_to_string(path.filename().wstring());
+    ImFormatString(source.Name, IM_ARRAYSIZE(source.Name), "%s", name.c_str());
+    return atlas->AddFontFromMemoryTTF(data, static_cast<int>(byteCount), size, &source, atlas->GetGlyphRangesDefault());
+}
+
+void MenuCommon::InitializeMenuFont(ImGuiIO& io)
+{
+    const auto* config = Config::Instance();
+    ImFontAtlas* atlas = io.Fonts;
+    if (!atlas->Fonts.empty() || !config->UseHQFont.value_or_default())
+        return;
+
+    const float requestedSize = config->FontSize.value_or_default();
+    fontSize = std::isfinite(requestedSize) && requestedSize > 0.0f ? requestedSize : 14.0f;
+    menuFontSize = fontSize;
+    atlas->Clear();
+    if (config->TTFFontPath.has_value())
+    {
+        io.FontDefault = LoadMenuFontFile(atlas, config->TTFFontPath.value(), fontSize);
+        if (io.FontDefault)
+            return;
+        LOG_WARN("Could not load the configured menu font. Using the default.");
+    }
+
+    wchar_t windowsDirectory[MAX_PATH] {};
+    const UINT length = GetSystemWindowsDirectoryW(windowsDirectory, IM_ARRAYSIZE(windowsDirectory));
+    if (length > 0 && length < IM_ARRAYSIZE(windowsDirectory))
+    {
+        const auto path = std::filesystem::path(windowsDirectory) / L"Fonts" / L"segoeui.ttf";
+        io.FontDefault = LoadMenuFontFile(atlas, path, fontSize);
+        if (io.FontDefault && !config->FontSize.has_value())
+            menuFontSize = 16.0f;
+    }
+
+    // Keep the bundled face for missing glyphs and for systems without Segoe UI.
+    ImFontConfig fallback;
+    fallback.MergeMode = io.FontDefault != nullptr;
+    ImFormatString(fallback.Name, IM_ARRAYSIZE(fallback.Name), "Hack-Regular.ttf");
+    io.FontDefault = atlas->AddFontFromMemoryCompressedBase85TTF(hack_compressed_compressed_data_base85, fontSize, &fallback);
+}
+
 void MenuCommon::Init(HWND InHwnd, bool isUWP)
 {
     // Reset shutdown flag in case of re-init
@@ -8690,7 +8827,6 @@ void MenuCommon::Init(HWND InHwnd, bool isUWP)
     _handle = InHwnd;
     _isVisible = false;
     _isUWP = isUWP;
-    lastPosition = { -1000.0f, -1000.0f };
 
     LOG_DEBUG("Handle: {0:X}", (size_t) _handle);
 
@@ -8733,29 +8869,7 @@ void MenuCommon::Init(HWND InHwnd, bool isUWP)
         }
     }
 
-    if (io.Fonts->Fonts.empty() && Config::Instance()->UseHQFont.value_or_default())
-    {
-        ImFontAtlas* atlas = io.Fonts;
-        atlas->Clear();
-
-        // This automatically becomes the next default font
-        ImFontConfig fontConfig;
-
-        if (Config::Instance()->FontSize.has_value())
-            fontSize = Config::Instance()->FontSize.value();
-
-        if (Config::Instance()->TTFFontPath.has_value())
-        {
-            io.FontDefault =
-                atlas->AddFontFromFileTTF(wstring_to_string(Config::Instance()->TTFFontPath.value()).c_str(), fontSize,
-                                          &fontConfig, io.Fonts->GetGlyphRangesDefault());
-        }
-        else
-        {
-            io.FontDefault = atlas->AddFontFromMemoryCompressedBase85TTF(hack_compressed_compressed_data_base85,
-                                                                         fontSize, &fontConfig);
-        }
-    }
+    InitializeMenuFont(io);
 
     if (!Config::Instance()->OverlayMenu.value_or_default())
     {

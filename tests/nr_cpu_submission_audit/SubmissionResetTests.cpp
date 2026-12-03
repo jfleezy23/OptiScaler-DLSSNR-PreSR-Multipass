@@ -1,6 +1,7 @@
 ﻿// Compile the unmodified production tracker; only the external COM/GPU boundary is fake.
 #include "../../OptiScaler/dlssnr/DlssNr_GpuLifetime.cpp"
 #include <cstdio>
+#include <new>
 
 using Microsoft::WRL::ComPtr;
 
@@ -75,8 +76,11 @@ struct CpuQueue final : CpuObject<ID3D12CommandQueue>
 struct CpuCommands final : CpuObject<ID3D12GraphicsCommandList>
 {
     ComPtr<IUnknown> watch;
+    bool failWatch = false;
     HRESULT SetPrivateDataInterface(REFGUID, const IUnknown* value) override
     {
+        if (failWatch)
+            return E_FAIL;
         watch = const_cast<IUnknown*>(value);
         return S_OK;
     }
@@ -329,6 +333,49 @@ bool collectionCanDestroyItsWrapper()
     return true;
 }
 
+template <class Tracker> auto unsubmittedProbe(Tracker& tracker, ID3D12GraphicsCommandList* commands)
+{
+    if constexpr (requires { tracker.UnsubmittedRecordingProbe(commands); })
+        return tracker.UnsubmittedRecordingProbe(commands);
+    else
+        return std::function<bool()>([] { return true; }); // Raw-address-only diagnostic control.
+}
+bool exactUnsubmittedIdentity()
+{
+    DlssNr::GpuLifetime tracker;
+    alignas(CpuCommands) unsigned char storage[sizeof(CpuCommands)];
+    auto* commands = new (storage) CpuCommands;
+    tracker.Record(commands);
+    const auto original = unsubmittedProbe(tracker, commands);
+    const bool live = original();
+    commands->~CpuCommands(); // Real fixture destruction releases its private-data watcher; no Reset.
+    commands = new (storage) CpuCommands;
+    tracker.Record(commands); // Identical address, distinct C++/recording generation.
+    const auto replacement = unsubmittedProbe(tracker, commands);
+    const bool replaced = !original() && replacement();
+    tracker.ResetRecording(commands);
+    const bool reset = !replacement();
+    commands->~CpuCommands();
+    return live && replaced && reset;
+}
+bool failedWatcherRejectsSnapshots()
+{
+    Fixture f;
+    f.tracker.ResetRecording(f.commands.Get());
+    f.commands->failWatch = true;
+    f.tracker.Record(f.commands.Get());
+    const auto unsubmitted = unsubmittedProbe(f.tracker, f.commands.Get());
+    const auto completed = f.tracker.SingleSubmissionCompletionProbe(f.commands.Get());
+    const bool rejectedBefore = !unsubmitted();
+    auto work = f.tracker.BeginSubmission(1, f.lists);
+    f.queue->Execute();
+    work.Complete(f.queue.Get());
+    f.queue->Complete();
+    const bool rejectedAfter = !completed();
+    f.tracker.ResetRecording(f.commands.Get());
+    return rejectedBefore && rejectedAfter;
+}
+
 int main()
 {
     const auto control = exercise(false);
@@ -364,5 +411,7 @@ int main()
           collectionCanDestroyItsWrapper());
     check("completion exceptions can be contained at hook boundary",
           completionExceptionsCanBeContainedAtHookBoundary());
+    check("exact unsubmitted identity rejects destruction, reused address and Reset", exactUnsubmittedIdentity());
+    check("failed destruction watcher rejects current identity and source snapshot", failedWatcherRejectsSnapshots());
     return passed ? 0 : 1;
 }

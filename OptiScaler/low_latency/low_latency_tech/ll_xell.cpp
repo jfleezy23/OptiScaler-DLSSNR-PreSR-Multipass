@@ -52,6 +52,7 @@ bool XeLL::init(IUnknown* pDevice)
 
     if (result)
     {
+        sleep_params_valid = false;
         XellHooks::blockExternalContexts(true);
 
 #ifdef LOW_LATENCY_INPUTS
@@ -101,6 +102,7 @@ bool XeLL::init(IUnknown* pDevice)
 
 void XeLL::deinit()
 {
+    sleep_params_valid = false;
     XellHooks::blockExternalContexts(false);
 
     o_xellDestroyContext(xell_context);
@@ -134,24 +136,22 @@ void XeLL::set_sleep_mode(SleepMode* sleep_mode)
     xell_sleep_params.minimumIntervalUs = sleep_mode->minimum_interval_us;
     xell_sleep_params.bLowLatencyBoost = sleep_mode->low_latency_boost;
 
-    static uint32_t last_bLowLatencyMode = 0;
-    static uint32_t last_minimumIntervalUs = 0;
-    static uint32_t last_bLowLatencyBoost = 0;
-
     // With ForceXeLL we have FG enabled but not actually working
     // but their FPS limit thinks that the FG is working
     if (Config::Instance()->ForceXeLL.value_or_default())
         xell_sleep_params.minimumIntervalUs /= 2;
 
-    if (xell_sleep_params.bLowLatencyMode != last_bLowLatencyMode ||
-        xell_sleep_params.minimumIntervalUs != last_minimumIntervalUs ||
-        xell_sleep_params.bLowLatencyBoost != last_bLowLatencyBoost)
+    if (!sleep_params_valid || xell_sleep_params.bLowLatencyMode != last_sleep_params.bLowLatencyMode ||
+        xell_sleep_params.minimumIntervalUs != last_sleep_params.minimumIntervalUs ||
+        xell_sleep_params.bLowLatencyBoost != last_sleep_params.bLowLatencyBoost)
     {
         auto result = o_xellSetSleepMode(xell_context, &xell_sleep_params) == XELL_RESULT_SUCCESS;
 
-        last_bLowLatencyMode = xell_sleep_params.bLowLatencyMode;
-        last_minimumIntervalUs = xell_sleep_params.minimumIntervalUs;
-        last_bLowLatencyBoost = xell_sleep_params.bLowLatencyBoost;
+        if (result)
+        {
+            last_sleep_params = xell_sleep_params;
+            sleep_params_valid = true;
+        }
     }
 }
 

@@ -1,12 +1,16 @@
 ﻿#include "pch.h"
 
 #include "DlssNr.h"
+#include "DlssNr_OwnNr.h"
+#include "DlssNr_GameNr.h"
+#include "PassProfiles.h"
 #include "DlssNrFeature_Vk.h"
 #include "DlssNrFinished_Vk.h"
 #include "DlssNr_PipelineUi.h"
 #include "DlssNr_Upscaler.h"
 #include "DlssNr_MenuSections.h"
 #include "DlssNr_Placement.h"
+#include "DlssNrDetailReusePolicy.h"
 #include <Config.h>
 #include <menu/menu_common.h>
 #include <algorithm>
@@ -15,18 +19,78 @@
 namespace DlssNr::MenuSections
 {
 
+static void RenderProfiles(Config* config)
+{
+    static char name[DlssNrProfiles::kMaxNameLength + 1] {};
+    static std::string selected, status;
+    ImGui::TextWrapped("Save NR appearance, lighting and processing routes. Load changes the current session; "
+                       "use Save Settings to keep it in OptiScaler.ini.");
+    ImGui::PushItemWidth(std::min(360.0f, ImGui::GetContentRegionAvail().x));
+    ImGui::TextUnformatted("Saved NR profile");
+    if (ImGui::BeginCombo("##NrSavedProfile", selected.empty() ? "Choose profile" : selected.c_str()))
+    {
+        const auto profiles = config->ListNrProfiles();
+        for (const auto& profile : profiles)
+            if (ImGui::Selectable(profile.c_str(), profile == selected))
+                selected = profile;
+        if (profiles.empty())
+            ImGui::TextDisabled("No NR profiles saved.");
+        ImGui::EndCombo();
+    }
+    ImGui::BeginDisabled(selected.empty());
+    if (ImGui::Button("Load selected NR profile"))
+    {
+        if (config->LoadNrProfile(selected, status))
+        {
+            status = "Loaded " + selected + ". Revert restores NR settings from before this load.";
+            RequestHistoryReset();
+        }
+    }
+    if (ImGui::Button("Overwrite selected NR profile"))
+        if (config->SaveNrProfile(selected, true, status))
+            status = "Saved " + selected + ".";
+    ImGui::EndDisabled();
+    ImGui::TextUnformatted("New NR profile name");
+    ImGui::InputText("##NrNewProfileName", name, sizeof(name));
+    const auto clean = DlssNrProfiles::SanitiseName(name);
+    ImGui::BeginDisabled(!clean);
+    if (ImGui::Button("Save new NR profile"))
+        if (config->SaveNrProfile(*clean, false, status))
+        {
+            selected = *clean;
+            status = "Saved " + selected + ".";
+        }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Up to 48 letters, digits, spaces, hyphens, underscores or dots. "
+                          "Files are stored in NRProfiles beside OptiScaler.");
+    ImGui::BeginDisabled(!config->CanRevertNrProfile());
+    if (ImGui::Button("Revert last NR profile load"))
+        if (config->RevertNrProfile(status))
+        {
+            status = "Restored NR settings from before the last profile load.";
+            RequestHistoryReset();
+        }
+    ImGui::EndDisabled();
+    if (!status.empty())
+        ImGui::TextWrapped("%s", status.c_str());
+    ImGui::PopItemWidth();
+    ImGui::Separator();
+}
+
 static void RenderPlacement(Config* config)
 {
-    const bool enabled = config->DlssNrEnabled.value_or_default();
+    const bool enabled = OwnNrEnabled();
     const bool finishedPicture = config->DlssNrFinishedPicture.value_or_default();
     if (finishedPicture && enabled)
     {
-        const auto feature = State::Instance().currentFeature;
-        if (State::Instance().swapchainApi == API::Vulkan)
+        auto& state = State::Instance();
+        if (state.swapchainApi == API::Vulkan)
             ImGui::TextWrapped("%s", DlssNr::FinishedVkStatus().c_str());
-        else if (feature && (feature->Api() != API::DX12 ||
-                             (feature->IsWithDx12() && State::Instance().swapchainApi != API::DX11 &&
-                              State::Instance().swapchainInteropApi != SwapchainInteropApi::Dx11wDx12)))
+        else if (const auto feature = state.ReadCurrentFeatureMenu();
+                 feature && (feature->api != API::DX12 ||
+                             (feature->withDx12 && state.swapchainApi != API::DX11 &&
+                              state.swapchainInteropApi != SwapchainInteropApi::Dx11wDx12)))
             ImGui::TextWrapped("This option needs DirectX 12 or a DirectX 11 upscaler marked w/Dx12.");
         else
             ImGui::TextWrapped("%s", DlssNr::FinishedPictureStatus().c_str());
@@ -47,7 +111,7 @@ static void RenderPlacement(Config* config)
 
 static void RenderStatus(Config* config)
 {
-    const bool enabled = config->DlssNrEnabled.value_or_default();
+    const bool enabled = OwnNrEnabled();
     const bool finishedPicture = config->DlssNrFinishedPicture.value_or_default();
     const auto dx12 = ReadStatus(Backend::Dx12);
     const auto vk = ReadStatus(Backend::Vulkan);
@@ -60,8 +124,8 @@ static void RenderStatus(Config* config)
     }
     else if (!dx12.running && !vulkan)
     {
-        const auto feature = State::Instance().currentFeature;
-        const bool nativeVk = feature && feature->Api() == API::Vulkan && !feature->IsWithDx12();
+        const auto feature = State::Instance().ReadCurrentFeatureMenu();
+        const bool nativeVk = feature && feature->api == API::Vulkan && !feature->withDx12;
         const auto& reason = nativeVk ? vk.failureReason : dx12.failureReason;
 
         if (!reason.empty())
@@ -83,7 +147,7 @@ static void RenderStatus(Config* config)
                 }
             }
         }
-        else if (feature && feature->Api() == API::DX11 && !feature->IsWithDx12())
+        else if (feature && feature->api == API::DX11 && !feature->withDx12)
         {
             ImGui::TextWrapped("NR needs the D3D12 bridge on D3D11. Choose an upscaler marked w/Dx12 and restart.");
         }
@@ -124,6 +188,13 @@ static void RenderStatus(Config* config)
             ImGui::SetTooltip("Time between the start and end of NR on the GPU, including delays while other work "
                               "runs.\nCompare FPS to check the effect on game performance.");
 
+        if (!vulkan && dx12.supersampleAllocationFailed)
+        {
+            ImGui::TextWrapped("Optional supersampling target unavailable; NR continues using shader resolve.");
+            if (ImGui::SmallButton("Retry"))
+                DlssNr::RetryAfterFailure();
+        }
+
         if (ms.has_value())
         {
             const auto& state = State::Instance();
@@ -143,42 +214,142 @@ static void RenderStatus(Config* config)
 namespace DlssNr
 {
 
+static Placement ConfiguredPlacement(const Config& config)
+{
+    return ResolvePlacement(config.DlssNrRunBeforeSr.value_or_default(), config.DlssNrDeferredDlss.value_or_default(),
+                            config.DlssNrResidualAcrossRr.value_or_default(), config.DlssNrFinishedPicture.value_or_default());
+}
+
+static const char* PlacementLabel(const Placement& placement, bool denoiseFirst)
+{
+    if (placement.finished)
+        return placement.deferred ? "Before upscale, apply at present" : "Finished picture";
+    if (placement.deferred)
+        return "Before upscale, apply after upscale";
+    if (denoiseFirst)
+        return "Denoise first";
+    return placement.beforeUpscale ? "Before upscale" : "After upscale";
+}
+
+static void RenderSetupSummary(const Config& config)
+{
+    // A horizontally scrollable page can report a content width larger than its visible child.
+    const auto* draw = ImGui::GetWindowDrawList();
+    auto* window = ImGui::GetCurrentWindow();
+    const float measuredRight = window->DC.CursorMaxPos.x;
+    const auto cursor = ImGui::GetCursorScreenPos();
+    const float left = std::max(cursor.x, draw->GetClipRectMin().x);
+    const float width = std::min(ImGui::GetContentRegionAvail().x, draw->GetClipRectMax().x - left);
+    if (width <= 0.0f)
+        return;
+    ImGui::SetCursorScreenPos({ left, cursor.y });
+    const bool wide = width >= 42.0f * ImGui::GetFontSize();
+    if (!ImGui::BeginTable(wide ? "##NrSetupColumns" : "##NrSetupRows", wide ? 3 : 2,
+                           ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings, { width, 0 }))
+    {
+        ImGui::SetCursorScreenPos(cursor);
+        return;
+    }
+
+    const auto preset = Profiles::PassSettings(config, 0).preset;
+    const auto model = GameNr::ModelName(preset);
+    const unsigned passes = config.DlssNrPasses.value_or_default();
+    const auto processing = std::format("{} pass{} at {}%", passes, passes == 1 ? "" : "es",
+                                        lroundf(config.DlssNrWorkingScale.value_or_default() * 100.0f));
+    const auto field = [wide](const char* label, const char* value)
+    {
+        ImGui::TableNextColumn();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", label);
+        ImGui::PopStyleColor();
+        if (!wide)
+            ImGui::TableNextColumn();
+        ImGui::TextWrapped("%s", value);
+    };
+    field("Pass 1 model preset", model.c_str());
+    field("Planned placement", PlacementLabel(ConfiguredPlacement(config), config.DlssNrDenoiseFirst.value_or_default()));
+    field("Passes and scale", processing.c_str());
+    ImGui::EndTable();
+    // This fixed readout fills the visible width. Only scrollable page controls determine horizontal extent.
+    window->DC.CursorMaxPos.x = measuredRight;
+}
+
 void RenderMenu(Config* config, float menuResScale)
 {
     using namespace MenuSections;
-    ImGui::Spacing();
-    if (auto header = ScopedCollapsingHeader("DLSS Neural Rendering"); header.IsHeaderOpen())
+    if (GameNr::Active())
+        ImGui::TextWrapped("%s", GameNrActiveMessage);
+    if (DriverGate::Blocked())
+        ImGui::TextWrapped("%s", DriverGate::UnsupportedDriverReason);
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float toggleGap = ImGui::GetStyle().ItemSpacing.x;
+    const bool pairedToggles = available >= ImGui::GetFontSize() * 32.0f;
+    const float toggleWidth = pairedToggles ? (available - toggleGap) * 0.5f : available;
+    const float toggleRight = ImGui::GetCursorPosX() + toggleWidth + toggleGap;
+    bool enabled = OwnNrEnabled();
+    ImGui::BeginDisabled(!OwnNrAllowed());
+    if (PipelineUi::CheckboxWrapped("Enable Neural Rendering", &enabled, toggleWidth))
     {
-        ScopedIndent indent {};
-        const float toggleGap = ImGui::GetStyle().ItemSpacing.x;
-        const float toggleWidth = (ImGui::GetContentRegionAvail().x - toggleGap) * 0.5f;
-        const float toggleRight = ImGui::GetCursorPosX() + toggleWidth + toggleGap;
-        bool enabled = config->DlssNrEnabled.value_or_default();
-        if (PipelineUi::CheckboxWrapped("Enable Neural Rendering", &enabled, toggleWidth))
-        {
-            config->DlssNrEnabled = enabled;
-            if (enabled && !config->DlssNrRunBeforeSr.has_value())
-                config->DlssNrRunBeforeSr = true;
-        }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Enable NR processing.");
+        config->DlssNrEnabled = enabled;
+        RequestHistoryReset();
+        if (enabled && !config->DlssNrRunBeforeSr.has_value())
+            config->DlssNrRunBeforeSr = true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip(GameNr::Active()        ? GameNrActiveMessage
+                          : DriverGate::Blocked() ? DriverGate::UnsupportedDriverReason
+                                                  : "Enable NR processing.");
 
-        bool applyModel = config->DlssNrApplyModel.value_or_default();
-        if (PipelineUi::CheckboxWrapped("Apply model", &applyModel, toggleWidth))
-            config->DlssNrApplyModel = applyModel;
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Show or hide the NR effect. The model still runs when hidden.\nDisable Enable Neural "
-                              "Rendering to stop its GPU cost.");
+    if (pairedToggles)
+        ImGui::SameLine(toggleRight);
+    bool applyModel = config->DlssNrApplyModel.value_or_default();
+    if (PipelineUi::CheckboxWrapped("Apply model", &applyModel, toggleWidth))
+        config->DlssNrApplyModel = applyModel;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Show or hide the NR effect. The model still runs when hidden.\nDisable Enable Neural "
+                          "Rendering to stop its GPU cost.");
 
-        const auto feature = State::Instance().currentFeature;
-        const bool rayReconstruction = feature && feature->GetUpscalerType() == Upscaler::DLSSD;
+    RenderStatus(config);
+    ImGui::Separator();
+    RenderSetupSummary(*config);
+
+    if (!ImGui::BeginTabBar("##NrWorkspace", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_TabListPopupButton | ImGuiTabBarFlags_DrawSelectedOverline))
+        return;
+
+    // A click in the optional pipeline diagram opens the same editor as its tab.
+    auto* storage = ImGui::GetStateStorage();
+    const auto targetKey = ImGui::GetID("##DiagramTarget");
+    const int requested = storage->GetInt(targetKey, -1);
+    if (requested >= 0)
+        storage->SetInt(targetKey, -1);
+    const auto requestedFlags = [requested](PipelineUi::Section section)
+    { return requested == (int) section ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None; };
+
+    ImGui::PushItemWidth(std::min(220.0f * menuResScale, available * 0.42f));
+    if (ImGui::BeginTabItem("Image", nullptr, requestedFlags(PipelineUi::Section::Blend)))
+    {
+        RenderBlend(config);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Model passes", nullptr, requestedFlags(PipelineUi::Section::Model)))
+    {
+        RenderModel(config);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Input", nullptr, requestedFlags(PipelineUi::Section::Input)))
+    {
+        RenderInput(config);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Pipeline"))
+    {
+        const auto feature = State::Instance().ReadCurrentFeatureMenu();
+        const bool rayReconstruction = feature && feature->backend == Upscaler::DLSSD;
         bool finished = config->DlssNrFinishedPicture.value_or_default();
-        auto placement = ResolvePlacement(config->DlssNrRunBeforeSr.value_or_default(),
-                                          config->DlssNrDeferredDlss.value_or_default(),
-                                          config->DlssNrResidualAcrossRr.value_or_default(), finished);
+        auto placement = ConfiguredPlacement(*config);
         bool generateBefore = placement.beforeUpscale;
         const bool denoiseFirstOn = config->DlssNrDenoiseFirst.value_or_default();
-        ImGui::SameLine(toggleRight);
         ImGui::BeginDisabled(placement.deferred || denoiseFirstOn);
         if (PipelineUi::CheckboxWrapped("Generate model before upscale", &generateBefore, toggleWidth))
         {
@@ -200,10 +371,9 @@ void RenderMenu(Config* config, float menuResScale)
             ImGui::SetTooltip(
                 "Apply NR after game effects and HUD. Early generation carries the edit through a separate upscaler.");
 
-        placement = ResolvePlacement(config->DlssNrRunBeforeSr.value_or_default(),
-                                     config->DlssNrDeferredDlss.value_or_default(),
-                                     config->DlssNrResidualAcrossRr.value_or_default(), finished);
-        ImGui::SameLine(toggleRight);
+        placement = ConfiguredPlacement(*config);
+        if (pairedToggles)
+            ImGui::SameLine(toggleRight);
         bool deferred = placement.deferred;
         if (PipelineUi::CheckboxWrapped("Generate before upscale, apply after upscale", &deferred, toggleWidth))
         {
@@ -219,10 +389,42 @@ void RenderMenu(Config* config, float menuResScale)
         ImGui::Spacing();
 
         // Denoise first. Written for people who did not design it: what it does, what it costs, what each knob is.
-        placement = ResolvePlacement(config->DlssNrRunBeforeSr.value_or_default(),
-                                     config->DlssNrDeferredDlss.value_or_default(),
-                                     config->DlssNrResidualAcrossRr.value_or_default(), finished);
+        placement = ConfiguredPlacement(*config);
         const bool denoiseBlocked = placement.deferred || finished;
+        {
+            DlssNrDetailReuse::PolicyFacts reuseFacts;
+            reuseFacts.enabled = true;
+            reuseFacts.externalFg = DlssNrDetailReuse::FrameGenerationInUse();
+            reuseFacts.beforeUpscale = placement.beforeUpscale;
+            reuseFacts.finishedPicture = finished;
+            reuseFacts.deferred = placement.deferred;
+            reuseFacts.denoiseFirst = config->DlssNrDenoiseFirst.value_or_default();
+            reuseFacts.spatial = config->DlssNrSpatialCompression.value_or_default();
+            reuseFacts.vulkan = feature && (feature->api != API::DX12 || feature->withDx12);
+            const char* reason = DlssNrDetailReuse::BlockReason(reuseFacts);
+            int reuseMode = config->DlssNrDetailReuse.value_or_default()
+                                ? (config->DlssNrDetailReuseInterval.value_or_default() >= 3 ? 2 : 1)
+                                : 0;
+            ImGui::BeginDisabled(reason != nullptr);
+            if (ImGui::Combo("Reuse NR detail (experimental)", &reuseMode,
+                             "Off\0Every other frame\0Every third frame\0"))
+            {
+                config->DlssNrDetailReuse = reuseMode != 0;
+                config->DlssNrDetailReuseInterval = reuseMode == 2 ? 3u : 2u;
+                RequestHistoryReset();
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip(
+                    "%s",
+                    reason
+                        ? reason
+                        : "Moves cached NR detail onto intervening frames using depth and motion.\n"
+                          "Lower model cost, but fast motion can trail. Third-frame mode smooths model updates.\n"
+                          "For native-resolution testing use a 1:1/DLAA hook and 100% Working Scale, with all FG off.");
+            if (reason && config->DlssNrDetailReuse.value_or_default())
+                ImGui::TextDisabled("Reuse suspended; NR runs every frame.");
+        }
         bool denoiseFirst = config->DlssNrDenoiseFirst.value_or_default();
         ImGui::BeginDisabled(denoiseBlocked);
         if (PipelineUi::CheckboxWrapped("Denoise at native, then NR, then upscale", &denoiseFirst, toggleWidth))
@@ -235,7 +437,7 @@ void RenderMenu(Config* config, float menuResScale)
                     : "Runs the game's own upscaler once more at the render resolution (Ray Reconstruction if the game "
                       "uses it, otherwise DLSS) so NR is shown a clean, denoised, steady image instead of the noisy "
                       "jittered one.\nNR edits that image; the second step below decides how the edit reaches the "
-                      "screen.\nNative DirectX 12 only. Costs one extra upscaler pass per frame.");
+                      "screen.\nNative DirectX 12 only. Costs an extra 1:1 pass; Private DLSS SR adds another pass.");
         if (denoiseFirst && !denoiseBlocked)
         {
             ScopedIndent denoiseIndent {};
@@ -248,7 +450,8 @@ void RenderMenu(Config* config, float menuResScale)
                 "Game upscaler again: the game's upscaler receives the NR'd clean image. Simple, but the second pass "
                 "gets no real sub-pixel samples, so it can look softer than native.\n\n"
                 "Private DLSS SR: the same, but a separate plain DLSS pass does the upscale and replaces the output. "
-                "Avoids running Ray Reconstruction twice.\n\n"
+                "Keeps NR's edit out of Ray Reconstruction. The normal game upscale still runs, so this route adds "
+                "both the 1:1 pass and private SR.\n\n"
                 "Edit onto the raw render: only NR's change is taken from the clean image, lined up with the raw "
                 "render's jitter and added onto it. The game's upscaler then sees real samples carrying the edit. "
                 "Sharpest in theory; Ray Reconstruction may soften part of the edit.");
@@ -301,11 +504,13 @@ void RenderMenu(Config* config, float menuResScale)
                 }
             }
             ImGui::TextWrapped("Denoise first: %s", DlssNr::DenoiseFirstStatus().c_str());
+            if (ReadStatus(Backend::Dx12).denoiseFirstFailed && ImGui::SmallButton("Retry##DenoiseFirst"))
+                DlssNr::RetryAfterFailure();
             ImGui::Spacing();
         }
 
         // placement is current: nothing it depends on changes in the denoise-first block above.
-        const bool nativePrivateVk = feature && feature->Api() == API::Vulkan && !feature->IsWithDx12();
+        const bool nativePrivateVk = feature && feature->api == API::Vulkan && !feature->withDx12;
         if (placement.deferred && !nativePrivateVk)
         {
             int backend = (int) GetPrivateUpscaler(config->DlssNrPrivateUpscaler.value_or_default());
@@ -315,39 +520,59 @@ void RenderMenu(Config* config, float menuResScale)
                 "Upscales only the NR edit, with or without game RR. FSR (FidelityFX) and XeSS need their runtimes.");
         }
 
-        PipelineUi::View view;
-        view.privateUpscaler =
-            PrivateUpscalerName(GetPrivateUpscaler(config->DlssNrPrivateUpscaler.value_or_default()));
-        view.enabled = enabled;
-        view.applyModel = config->DlssNrApplyModel.value_or_default();
-        view.passes = config->DlssNrPasses.value_or_default();
-        view.scalePercent = (int) lroundf(config->DlssNrWorkingScale.value_or_default() * 100.0f);
-        view.rayReconstruction = rayReconstruction;
-        if (finished)
-            view.route = placement.deferred ? PipelineUi::Route::FinishedBefore : PipelineUi::Route::Finished;
-        else if (placement.deferred)
-            view.route = PipelineUi::Route::Deferred;
-        else
-            view.route = placement.beforeUpscale ? PipelineUi::Route::Before : PipelineUi::Route::After;
-
-        static PipelineUi::Section selected = PipelineUi::Section::Placement;
-        ImGui::Separator();
-        PipelineUi::Draw(view, selected);
-        ImGui::Separator();
-        ImGui::Spacing();
-        RenderStatus(config);
-        ImGui::SeparatorText(PipelineUi::SectionName(selected));
-        ImGui::PushItemWidth(std::min(220.0f * menuResScale, ImGui::GetContentRegionAvail().x * 0.42f));
-        static constexpr void (*sections[])(Config*) = { RenderPlacement, RenderInput, RenderModel, RenderBlend };
-        sections[(int) selected](config);
-        ImGui::PopItemWidth();
-        if (ImGui::CollapsingHeader("Inspect NR"))
+        RenderPlacement(config);
+        if (ImGui::CollapsingHeader("Pipeline diagram"))
         {
-            ImGui::PushItemWidth(std::min(220.0f * menuResScale, ImGui::GetContentRegionAvail().x * 0.42f));
-            RenderInspect(config);
-            ImGui::PopItemWidth();
+            PipelineUi::View view;
+            view.privateUpscaler =
+                PrivateUpscalerName(GetPrivateUpscaler(config->DlssNrPrivateUpscaler.value_or_default()));
+            view.enabled = OwnNrEnabled();
+            view.applyModel = config->DlssNrApplyModel.value_or_default();
+            view.passes = config->DlssNrPasses.value_or_default();
+            view.scalePercent = (int) lroundf(config->DlssNrWorkingScale.value_or_default() * 100.0f);
+            view.rayReconstruction = rayReconstruction;
+            if (finished)
+                view.route = placement.deferred ? PipelineUi::Route::FinishedBefore : PipelineUi::Route::Finished;
+            else if (placement.deferred)
+                view.route = PipelineUi::Route::Deferred;
+            else
+                view.route = placement.beforeUpscale ? PipelineUi::Route::Before : PipelineUi::Route::After;
+
+            auto selected = PipelineUi::Section::Placement;
+            PipelineUi::Draw(view, selected);
+            if (selected != PipelineUi::Section::Placement)
+                storage->SetInt(targetKey, (int) selected);
         }
+        ImGui::EndTabItem();
     }
+    if (ImGui::BeginTabItem("Inspect"))
+    {
+        RenderInspect(config);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Profiles"))
+    {
+        RenderProfiles(config);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Startup"))
+    {
+        bool unlockGameNr = config->DlssNrUnlockGameNr.value_or_default();
+        if (ImGui::Checkbox("Unlock native in-game NR (restart)", &unlockGameNr))
+            config->DlssNrUnlockGameNr = unlockGameNr;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("For games with their own NVIDIA NR option. Game-owned NR replaces OptiScaler's NR "
+                              "and bypasses our private lighting/composition. Opt-in per title; save and restart.");
+        bool preload = config->DlssNrPreload.value_or_default();
+        if (ImGui::Checkbox("Preload NR (restart)", &preload))
+            config->DlssNrPreload = preload;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Load the NR runtime after successful NVIDIA NGX initialization. Reduces first-toggle "
+                              "loading; model creation still waits for the game's parameters. Save and restart.");
+        ImGui::EndTabItem();
+    }
+    ImGui::PopItemWidth();
+    ImGui::EndTabBar();
 }
 
 } // namespace DlssNr

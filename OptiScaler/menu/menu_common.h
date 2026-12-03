@@ -4,6 +4,7 @@
 #include <Config.h>
 
 #include <imgui/imgui.h>
+#include "ScopedCollapsingHeader.h"
 
 class ScopedIndent
 {
@@ -14,36 +15,6 @@ class ScopedIndent
 
   private:
     float m_indent;
-};
-
-class ScopedCollapsingHeader
-{
-  public:
-    explicit ScopedCollapsingHeader(const char* label, ImGuiTreeNodeFlags flags = 0)
-    {
-        ImGui::PushID(label);
-
-        ImGui::BeginChild("##CollapsingHeaderChild", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY,
-                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-
-        _headerOpen = ImGui::CollapsingHeader(label, flags);
-        _active = true;
-    }
-
-    bool IsHeaderOpen() const { return _headerOpen; }
-
-    ~ScopedCollapsingHeader()
-    {
-        if (_active)
-        {
-            ImGui::EndChild();
-            ImGui::PopID();
-        }
-    }
-
-  private:
-    bool _active = false;
-    bool _headerOpen = false;
 };
 
 template <typename T> struct MenuOption
@@ -125,8 +96,6 @@ class MenuCommon
 
     inline static void SeparatorWithHelpMarker(const char* label, const char* tip);
 
-    static Upscaler GetBackendCode(const API api);
-    static void GetCurrentBackendInfo(const API api, Upscaler& upscaler, std::string* name);
     static void RenderUpscalerCombo(const API api, Upscaler currentUpscaler, const std::vector<Upscaler>& options);
     static void AddDx11Backends(Upscaler upscaler);
     static void AddDx12Backends(Upscaler upscaler);
@@ -137,6 +106,8 @@ class MenuCommon
     template <typename TStorage, typename T>
     static void PopulateCombo(const std::string& name, TStorage& currentValue,
                               const std::vector<MenuOption<T>>& options);
+
+    static void InitializeMenuFont(ImGuiIO& io);
 
     struct RenderMenuContext;
 
@@ -159,7 +130,8 @@ class MenuCommon
     // RenderMainMenuWindow section helpers. These keep the main window flow readable
     // without changing the existing ImGui layout, labels, or setting side effects.
     static void RenderMainMenuHeaderMessages(RenderMenuContext& ctx);
-    static void RenderMainMenuTable(RenderMenuContext& ctx);
+    static void RenderWorkspace(RenderMenuContext& ctx);
+    static void RenderMenuPreferences(RenderMenuContext& ctx);
     static void RenderActiveUpscalerSettings(RenderMenuContext& ctx);
     static void RenderFrameGenerationSelection(RenderMenuContext& ctx);
     static void RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx);

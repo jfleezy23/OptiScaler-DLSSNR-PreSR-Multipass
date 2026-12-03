@@ -182,6 +182,14 @@ struct PrivateUpscalerDx12::Impl
             p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
             p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
             p->Set(NVSDK_NGX_Parameter_PerfQualityValue, info.quality);
+            if (info.dlssPreset)
+                for (const char* key : { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
+                                         NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality })
+                    p->Set(key, info.dlssPreset);
             autoExposure = info.autoExposure;
             unsigned flags = (inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0) |
                              (jittered ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0) |

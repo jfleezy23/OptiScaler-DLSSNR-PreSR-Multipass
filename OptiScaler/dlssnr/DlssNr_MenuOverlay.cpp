@@ -16,8 +16,8 @@ static void RenderSpatialOutlines()
     if (!config.DlssNrEnabled.value_or_default() || !config.DlssNrSpatialCompression.value_or_default() ||
         (!config.DlssNrSpatialShowCenter.value_or_default() && !config.DlssNrSpatialShowWork.value_or_default()))
         return;
-    const auto feature = State::Instance().currentFeature;
-    const bool nativeVk = feature && feature->Api() == API::Vulkan && !feature->IsWithDx12();
+    const auto feature = State::Instance().ReadCurrentFeatureMenu();
+    const bool nativeVk = feature && feature->api == API::Vulkan && !feature->withDx12;
     if (!ReadStatus(nativeVk ? Backend::Vulkan : Backend::Dx12).spatialActive)
         return;
     const auto screen = ImGui::GetIO().DisplaySize;

@@ -41,10 +41,6 @@ SetWindowsHookExA_t o_SetWindowsHookExA = ::SetWindowsHookExA;
 SetWindowsHookExW_t o_SetWindowsHookExW = ::SetWindowsHookExW;
 UnhookWindowsHookEx_t o_UnhookWindowsHookEx = ::UnhookWindowsHookEx;
 GameInputCreate_t o_GameInputCreate = nullptr;
-XInputGetState_t o_XInputGetState = nullptr;
-XInputGetState_t o_XInputGetStateEx = nullptr;
-XInputGetKeystroke_t o_XInputGetKeystroke = nullptr;
-XInputSetState_t o_XInputSetState = nullptr;
 DirectInput8Create_t o_DirectInput8Create = nullptr;
 DirectInputCreateA_t o_DirectInputCreateA = nullptr;
 DirectInputCreateW_t o_DirectInputCreateW = nullptr;
@@ -56,6 +52,7 @@ DirectInputGetDeviceData_t o_DirectInputDeviceGetDeviceData = nullptr;
 DirectInputDeviceRelease_t o_DirectInputDeviceRelease = nullptr;
 
 thread_local int bypassHookDepth = 0;
+static bool shutdownInProgress = false; // Guarded by _state.Mutex.
 
 bool ShouldApplyBlockingPolicyLocked() { return bypassHookDepth == 0 && _state.MenuVisible && _state.Focused; }
 
@@ -92,7 +89,7 @@ void HandleBlockingFocusLossLocked()
     // Focus loss temporarily releases game-input blocking while the menu may remain open.
     EndCursorClipBlockLocked();
     DrainDirectInputBufferedDataLocked();
-    DrainXInputKeystrokesLocked();
+    RequestXInputDrainLocked();
     ResetButtonBlockedStateLocked();
     ResetRawInputBlockStateLocked();
     ResetRawInputSanitizeCacheLocked();
@@ -760,7 +757,7 @@ void ApplyMenuVisibilityChangeLocked(bool visible)
         // releasing the menu block so menu-time events cannot replay into the
         // game on the first frame after closing.
         DrainDirectInputBufferedDataLocked();
-        DrainXInputKeystrokesLocked();
+        RequestXInputDrainLocked();
 
         _state.HasBlockedCursorScreenPos = false;
         _state.BlockedCursorScreenPos = {};
@@ -773,10 +770,10 @@ void ApplyMenuVisibilityChangeLocked(bool visible)
     }
 }
 
-bool Initialize(const InitializeOptions& options)
+static bool InitializeLocked(const InitializeOptions& options)
 {
-    std::unique_lock lock(_state.Mutex);
-
+    if (shutdownInProgress)
+        return false;
     if (_state.CurrentProcessId == 0)
         _state.CurrentProcessId = GetCurrentProcessId();
 
@@ -806,7 +803,6 @@ bool Initialize(const InitializeOptions& options)
             if (_state.HooksInstalled)
             {
                 UpdateGameInputIntegrationLocked();
-                UpdateXInputIntegrationLocked();
                 UpdateDirectInputIntegrationLocked();
             }
         }
@@ -842,11 +838,20 @@ bool Initialize(const InitializeOptions& options)
     if (hooksInstalled)
     {
         UpdateGameInputIntegrationLocked();
-        UpdateXInputIntegrationLocked();
         UpdateDirectInputIntegrationLocked();
     }
 
     return hooksInstalled;
+}
+
+bool Initialize(const InitializeOptions& options)
+{
+    std::unique_lock lock(_state.Mutex);
+    const bool installed = InitializeLocked(options);
+    lock.unlock();
+    if (installed)
+        UpdateXInputIntegration();
+    return installed;
 }
 
 bool Initialize(HWND targetHwnd, bool isUwp)
@@ -1099,6 +1104,9 @@ void ResetStateAfterShutdown()
 void Shutdown()
 {
     std::unique_lock lock(_state.Mutex);
+    if (shutdownInProgress)
+        return;
+    shutdownInProgress = true;
 
     // Restore cursor confinement and clear the blocking policy before any hook teardown
     if (_state.MenuVisible)
@@ -1106,13 +1114,18 @@ void Shutdown()
     else if (_state.CursorClipReleasedForMenu)
         EndCursorClipBlockLocked();
 
-    const bool windowSubclassRemoved = RemoveWindowSubclass(true);
+    lock.unlock();
+    FlushXInputDrains();
+    lock.lock();
+
+    const bool windowSubclassRemoved = RemoveAllWindowSubclassesLocked();
     const bool trackedWindowsHooksRemoved = ReleaseTrackedWindowsHooksLocked();
     RemoveExternalRawInputSinkLocked();
     const bool externalMouseHookRemoved = RemoveExternalMouseHookLocked();
 
     const bool directInputRemoved = RemoveDirectInputHooksLocked();
-    const bool xInputRemoved = RemoveXInputHooksLocked();
+    std::vector<HMODULE> xInputReferences;
+    const bool xInputRemoved = RemoveXInputHooksLocked(xInputReferences);
     const bool gameInputRemoved = RemoveGameInputHooksLocked();
     const bool win32HooksRemoved = RemoveHooks();
 
@@ -1124,10 +1137,14 @@ void Shutdown()
                   windowSubclassRemoved ? 1 : 0, trackedWindowsHooksRemoved ? 1 : 0, externalMouseHookRemoved ? 1 : 0,
                   directInputRemoved ? 1 : 0, xInputRemoved ? 1 : 0, gameInputRemoved ? 1 : 0,
                   win32HooksRemoved ? 1 : 0);
-        return;
     }
+    else
+        ResetStateAfterShutdown();
 
-    ResetStateAfterShutdown();
+    shutdownInProgress = false;
+    lock.unlock();
+    for (HMODULE module : xInputReferences)
+        FreeLibrary(module);
 }
 
 static void BeginFrameLocked(HWND targetHwnd, HWND inputHwnd, bool hasInputHwnd, bool isUwp)
@@ -1150,7 +1167,6 @@ static void BeginFrameLocked(HWND targetHwnd, HWND inputHwnd, bool hasInputHwnd,
 
     // Optional input APIs may be loaded after OptiInput initialization.
     UpdateGameInputIntegrationLocked();
-    UpdateXInputIntegrationLocked();
     UpdateDirectInputIntegrationLocked();
 
     UpdateFocusState(_state.TargetHwnd);
@@ -1163,21 +1179,31 @@ static void BeginFrameLocked(HWND targetHwnd, HWND inputHwnd, bool hasInputHwnd,
 void BeginFrame(HWND targetHwnd, bool isUwp)
 {
     std::unique_lock lock(_state.Mutex);
+    if (shutdownInProgress)
+        return;
 
     if (!_state.Initialized)
-        Initialize(targetHwnd, isUwp);
+        InitializeLocked({ .TargetHwnd = targetHwnd, .IsUwp = isUwp });
 
     BeginFrameLocked(targetHwnd, nullptr, false, isUwp);
+    lock.unlock();
+    FlushXInputDrains();
+    UpdateXInputIntegration();
 }
 
 void BeginFrame(HWND targetHwnd, HWND inputHwnd, bool isUwp)
 {
     std::unique_lock lock(_state.Mutex);
+    if (shutdownInProgress)
+        return;
 
     if (!_state.Initialized)
-        Initialize(targetHwnd, inputHwnd, isUwp);
+        InitializeLocked({ .TargetHwnd = targetHwnd, .InputHwnd = inputHwnd, .IsUwp = isUwp });
 
     BeginFrameLocked(targetHwnd, inputHwnd, inputHwnd != nullptr, isUwp);
+    lock.unlock();
+    FlushXInputDrains();
+    UpdateXInputIntegration();
 }
 
 void FeedImGui(bool menuVisible)
@@ -1323,17 +1349,25 @@ void FeedImGui(bool menuVisible)
 void EndFrame(bool menuVisible)
 {
     std::unique_lock lock(_state.Mutex);
+    if (shutdownInProgress)
+        return;
 
     ApplyMenuVisibilityChangeLocked(menuVisible);
     LogInputHealthSnapshotLocked("EndFrame");
     ClearTransientState();
+    lock.unlock();
+    FlushXInputDrains();
 }
 
 void SetMenuVisible(bool visible)
 {
     std::unique_lock lock(_state.Mutex);
+    if (shutdownInProgress)
+        return;
 
     ApplyMenuVisibilityChangeLocked(visible);
+    lock.unlock();
+    FlushXInputDrains();
 }
 
 bool IsFocused()

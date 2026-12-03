@@ -179,6 +179,11 @@ struct DlssNr_Dx12
             std::vector<ModelBoundary> models { ModelBoundary {} };
             unsigned successfulDispatches = 0;
             bool failed = false, reset = false, spatialFallback = false, spatialActive = false;
+            bool outputNativeFailed = false;
+            struct CachedSurfaces
+            {
+                bool outputNativeFailed = false;
+            } altSurfaces;
             const char* reason = "";
             std::string spatialFallbackReason;
         } nr;

@@ -62,11 +62,17 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     if (queue && (FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice.Get() != device))
         return say("NR DLSS enlargement queue/device mismatch.");
     const bool structural = resolve.Transfer == 3;
+    const bool superior = DlssNr::Superior::Enabled(resolve.Transfer);
+    const unsigned preset =
+        superior ? DlssNr::Superior::Preset(Config::Instance()->DlssNrSuperiorScalingPreset.value_or_default()) : 0;
+    const auto modelIdentity = Dx12PassSettings(*Config::Instance(), 0);
     const auto desc = proxy->GetDesc();
     const unsigned w = unsigned(desc.Width), h = desc.Height;
-    if (enlarger && (enlarger->w != w || enlarger->h != h || enlarger->outW != resolve.Width ||
-                     enlarger->outH != resolve.Height || (queue && enlarger->queue.Get() != queue) ||
-                     enlarger->depthInverted != frame.DepthInverted || enlarger->structural != structural))
+    const unsigned outW = superior ? w : resolve.Width, outH = superior ? h : resolve.Height;
+    if (enlarger && (enlarger->w != w || enlarger->h != h || enlarger->outW != outW || enlarger->outH != outH ||
+                     (queue && enlarger->queue.Get() != queue) || enlarger->depthInverted != frame.DepthInverted ||
+                     enlarger->structural != structural || enlarger->superior != superior ||
+                     enlarger->preset != preset || (superior && !(enlarger->modelIdentity == modelIdentity))))
         ReleaseEnlarger();
     CollectEnlargers();
     if (!enlarger)
@@ -77,18 +83,41 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
         auto& g = *enlarger;
         g.w = w;
         g.h = h;
-        g.outW = resolve.Width;
-        g.outH = resolve.Height;
+        g.outW = outW;
+        g.outH = outH;
         g.depthInverted = frame.DepthInverted;
         g.queue = queue;
         g.structural = structural;
+        g.superior = superior;
+        g.preset = preset;
+        g.modelIdentity = modelIdentity;
+        g.carrierPassthrough = resolve.Passthrough;
+        g.carrierMapping = resolve.ReversibleMode;
+        if (superior)
+        {
+            wchar_t runtimePath[32768] {};
+            version_t version {};
+            const auto runtime = GetModuleHandleW(L"nvngx_dlssnr.dll");
+            if (!runtime || !GetModuleFileNameW(runtime, runtimePath, std::size(runtimePath)) ||
+                !Util::GetFileVersion(runtimePath, &version) || version.major != 310 ||
+                (version.minor != 8 && version.minor != 9))
+            {
+                g.failed = true;
+                return say("Superior needs a verified 310.8/310.9 model family; using Matched residual.");
+            }
+            g.mainOnly = version.minor == 8;
+            g.superiorResidual.Attach(CreateScratch(device, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h));
+            g.superiorLow.Attach(CreateScratch(device, DXGI_FORMAT_R16G16B16A16_FLOAT, DlssNr::Superior::LowExtent(w),
+                                               DlssNr::Superior::LowExtent(h)));
+        }
         g.input.Attach(CreateScratch(device, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h));
         g.output.Attach(CreateScratch(device, DXGI_FORMAT_R16G16B16A16_FLOAT, g.outW, g.outH));
         g.depth.Attach(CreateScratch(device, DXGI_FORMAT_R32_FLOAT, w, h));
         g.motion.Attach(CreateScratch(device, DXGI_FORMAT_R32G32_FLOAT, w, h));
         g.exposure.Attach(CreateScratch(device, DXGI_FORMAT_R32_FLOAT, 1, 1));
         g.failed = true;
-        if (!g.input || !g.output || !g.depth || !g.motion || !g.exposure)
+        if (!g.input || !g.output || !g.depth || !g.motion || !g.exposure ||
+            (superior && (!g.superiorResidual || !g.superiorLow)))
             return say("DLSS enlargement resource allocation failed; use Retry.");
         lifetime.Record(cmd);
         g.lifetime.Record(cmd);
@@ -105,7 +134,9 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
         info.height = h;
         info.outputWidth = g.outW;
         info.outputHeight = g.outH;
-        info.quality = 2;
+        info.quality = superior ? NVSDK_NGX_PerfQuality_Value_DLAA : 2;
+        info.dlssPreset = preset;
+        info.hdr = info.autoExposure = superior;
         info.depthInverted = frame.DepthInverted;
         info.rayReconstruction = false; // This carrier comes from an already reconstructed image.
         if (!g.dlss->Init(device, cmd, info))
@@ -121,6 +152,13 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
         return nullptr;
     if (!g.submitted)
         return say("Waiting for DLSS enlargement initialization submission.");
+    if (superior && (g.carrierPassthrough != resolve.Passthrough || g.carrierMapping != resolve.ReversibleMode))
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
+        g.carrierPassthrough = resolve.Passthrough;
+        g.carrierMapping = resolve.ReversibleMode;
+    }
     const auto dd = depth->GetDesc(), md = motion->GetDesc();
     const auto regions = DlssNr::ResolveGuideRegions(
         { unsigned(dd.Width), dd.Height }, { unsigned(md.Width), md.Height },
@@ -128,11 +166,35 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
         frame.MotionVectorsLowResolution, frame.DepthSubrectBaseX, frame.DepthSubrectBaseY, frame.MotionSubrectBaseX,
         frame.MotionSubrectBaseY);
     if (!regions.depth.valid() || !regions.motion.valid())
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
         return say("DLSS enlargement needs valid depth and motion.");
+    }
+    if (!frame.MotionScaleValid || !frame.RenderSubrectWidth || !frame.RenderSubrectHeight ||
+        !std::isfinite(frame.MvScaleX) || !std::isfinite(frame.MvScaleY) || frame.MvScaleX == 0 || frame.MvScaleY == 0)
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
+        return say("DLSS enlargement needs valid render-pixel motion metadata.");
+    }
+    DlssNrFrameInfo motionFrame = frame;
+    if (!motionFrame.SourceSequence)
+        motionFrame.SourceSequence = sourceSequence;
+    const auto cleanMotion = g.motionHistory.Prepare(motionFrame, reset || frame.Reset || g.reset);
+    if (!cleanMotion.valid || !frame.JitterOffsetsValid || !std::isfinite(frame.JitterX) ||
+        !std::isfinite(frame.JitterY))
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
+        return say("DLSS enlargement needs valid source jitter metadata.");
+    }
     lifetime.Record(cmd);
     g.lifetime.Record(cmd);
     DlssNrConstants encode {};
-    encode.Mode = structural ? DlssNrMode_EncodeResizeField : DlssNrMode_EncodeProxyResidual;
+    encode.Mode = superior     ? DlssNrMode_SuperiorCarrier
+                  : structural ? DlssNrMode_EncodeResizeField
+                               : DlssNrMode_EncodeProxyResidual;
     encode.Width = w;
     encode.Height = h;
     encode.Passthrough = resolve.Passthrough;
@@ -149,16 +211,38 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     guides.ColourStrength = float(regions.motion.height);
     guides.CompareSwap = regions.motion.x;
     guides.Transfer = regions.motion.y;
-    const auto referenceW = frame.MotionVectorsLowResolution ? frame.RenderSubrectWidth : frame.OutputWidth;
-    const auto referenceH = frame.MotionVectorsLowResolution ? frame.RenderSubrectHeight : frame.OutputHeight;
-    guides.MvScaleX = frame.MvScaleX * float(w) / std::max(referenceW ? referenceW : regions.motion.width, 1u);
-    guides.MvScaleY = frame.MvScaleY * float(h) / std::max(referenceH ? referenceH : regions.motion.height, 1u);
+    guides.WhitePoint = cleanMotion.x * (float(w) / frame.RenderSubrectWidth);
+    guides.MaxRatio = cleanMotion.y * (float(h) / frame.RenderSubrectHeight);
+    // Clean-grid p maps to source-guide p+j, regardless of whether MV values include jitter.
+    guides.CompareSplit = frame.JitterX / frame.RenderSubrectWidth;
+    guides.CompareZoom = frame.JitterY / frame.RenderSubrectHeight;
+    // NGX scales decode render-pixel motion independently of the texture's sampling resolution.
+    const auto referenceW = frame.RenderSubrectWidth;
+    const auto referenceH = frame.RenderSubrectHeight;
+    guides.MvScaleX = frame.MvScaleX * (float(w) / referenceW);
+    guides.MvScaleY = frame.MvScaleY * (float(h) / referenceH);
     if (Config::Instance()->DlssNrHoldFrame.value_or_default())
+    {
         guides.MvScaleX = guides.MvScaleY = 0;
+        guides.WhitePoint = guides.MaxRatio = 0;
+    }
+    if (!std::isfinite(guides.MvScaleX) || !std::isfinite(guides.MvScaleY) || !std::isfinite(guides.WhitePoint) ||
+        !std::isfinite(guides.MaxRatio))
+    {
+        g.reset = true;
+        g.motionHistory.Clear();
+        return say("DLSS enlargement motion conversion is not finite.");
+    }
+    if (cleanMotion.zeroMotion)
+    {
+        guides.MvScaleX = guides.MvScaleY = 0;
+        guides.WhitePoint = guides.MaxRatio = 0;
+    }
     ok &= shader.DispatchPass(cmd, guides, depth, motion, nullptr, nullptr, nullptr, g.depth.Get(), g.motion.Get());
     if (!ok)
     {
         g.reset = true;
+        g.motionHistory.Clear();
         return say("DLSS enlargement guide/carrier preparation failed.");
     }
     for (auto* r : { g.input.Get(), g.depth.Get(), g.motion.Get() })
@@ -176,7 +260,7 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     f.height = h;
     f.outputWidth = g.outW;
     f.outputHeight = g.outH;
-    f.reset = reset || frame.Reset || g.reset || frames < g.lastFrame || frames > g.lastFrame + 1;
+    f.reset = cleanMotion.reset || frames < g.lastFrame || frames > g.lastFrame + 1;
     // Resampled motion already measures pixels at the private input resolution.
     f.motionScaleX = f.motionScaleY = 1;
     // Post-upscale and finished-picture colour has already been de-jittered by the game.
@@ -192,10 +276,53 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     g.readable = true;
     g.lastFrame = frames;
     g.reset = !ok;
+    if (ok)
+        g.motionHistory.Commit(motionFrame);
+    else
+        g.motionHistory.Clear();
     if (!ok)
     {
         g.failed = true;
         return say("Private DLSS SR: " + g.dlss->Error());
+    }
+    if (superior)
+    {
+        if (g.superiorReadable)
+            Barrier(cmd, g.superiorResidual.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.superiorReadable = false;
+        DlssNrConstants decode {};
+        decode.Mode = DlssNrMode_SuperiorDecode;
+        decode.Width = w;
+        decode.Height = h;
+        if (!shader.DispatchPass(cmd, decode, g.output.Get(), nullptr, nullptr, nullptr, nullptr,
+                                 g.superiorResidual.Get(), nullptr))
+        {
+            g.reset = true;
+            return say("Superior residual decode failed; using Matched residual.");
+        }
+        Barrier(cmd, g.superiorResidual.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        g.superiorReadable = true;
+        if (g.superiorLowReadable)
+            Barrier(cmd, g.superiorLow.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.superiorLowReadable = false;
+        DlssNrConstants low {};
+        low.Mode = DlssNrMode_SuperiorLow;
+        low.Width = DlssNr::Superior::LowExtent(w);
+        low.Height = DlssNr::Superior::LowExtent(h);
+        if (!shader.DispatchPass(cmd, low, g.superiorResidual.Get(), nullptr, nullptr, nullptr, nullptr,
+                                 g.superiorLow.Get(), nullptr))
+        {
+            g.reset = true;
+            return say("Superior low-frequency preparation failed; using Matched residual.");
+        }
+        Barrier(cmd, g.superiorLow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        g.superiorLowReadable = true;
+        enlargementStatus.clear();
+        return g.superiorResidual.Get();
     }
     enlargementStatus.clear();
     return g.output.Get();

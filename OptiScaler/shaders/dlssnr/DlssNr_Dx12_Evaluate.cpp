@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include <dlssnr/DlssNr_OwnNr.h>
 #include "DlssNr_Dx12_State.h"
 
 void DlssNr_Dx12::State::EvaluateInternal(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
@@ -24,7 +25,7 @@ void DlssNr_Dx12::State::EvaluateInternal(ID3D12GraphicsCommandList* cmd, NVSDK_
         deferredSr.Cancel();
         lastFinishedMode = finishedMode;
     }
-    if (!cfg.DlssNrEnabled.value_or_default())
+    if (!DlssNr::OwnNrEnabled())
     {
         deferredSr.Cancel();
         late.Cancel();

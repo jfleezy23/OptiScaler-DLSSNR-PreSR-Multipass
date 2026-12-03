@@ -209,6 +209,8 @@ void SetInputWindow(HWND hwnd, bool useWndProcSubclass, bool explicitInputHwnd)
     }
 }
 
+constexpr wchar_t WindowSubclassProperty[] = L"OptiInput.WndProc.18C7A987-7D6B-4EB9-A489-1317D4E2CC56";
+
 bool TryGetWindowProc(HWND hwnd, WNDPROC* wndProc)
 {
     if (wndProc == nullptr)
@@ -363,47 +365,67 @@ bool ValidateInputWindowLocked()
     return true;
 }
 
+WNDPROC OriginalWindowProcLocked(HWND hwnd)
+{
+    const auto it = _state.OriginalWndProcs.find(hwnd);
+    if (it == _state.OriginalWndProcs.end())
+        return nullptr;
+    // Window properties are removed on destruction, so a reused HWND cannot inherit an old callback.
+    if (!IsWindow(hwnd) || GetPropW(hwnd, WindowSubclassProperty) != reinterpret_cast<HANDLE>(&_state))
+    {
+        _state.OriginalWndProcs.erase(it);
+        return nullptr;
+    }
+    return it->second;
+}
+
 bool InstallWindowSubclass(HWND hwnd)
 {
     WNDPROC currentWndProc = nullptr;
-
     if (!TryGetWindowProc(hwnd, &currentWndProc))
     {
-        LOG_WARN("InstallWindowSubclass failed to query current WndProc hwnd:{}", static_cast<void*>(hwnd));
         _state.WndProcSubclassed = false;
         _state.OriginalWndProc = nullptr;
         return false;
     }
 
+    const auto original = OriginalWindowProcLocked(hwnd);
     if (currentWndProc == OptiInputWndProc)
     {
-        _state.WndProcSubclassed = _state.OriginalWndProc != nullptr;
-        LOG_DEBUG("InstallWindowSubclass found existing OptiInput WndProc hwnd:{} original:{} subclassed:{}",
-                  static_cast<void*>(hwnd), reinterpret_cast<std::uintptr_t>(_state.OriginalWndProc),
-                  _state.WndProcSubclassed ? 1 : 0);
+        _state.OriginalWndProc = original;
+        _state.WndProcSubclassed = original != nullptr;
         return _state.WndProcSubclassed;
     }
+    if (original && currentWndProc != original)
+    {
+        // A third party still chains into our existing callback. Do not insert us twice.
+        _state.OriginalWndProc = original;
+        _state.WndProcSubclassed = false;
+        return false;
+    }
 
+    _state.OriginalWndProcs[hwnd] = currentWndProc;
+    if (!SetPropW(hwnd, WindowSubclassProperty, reinterpret_cast<HANDLE>(&_state)))
+    {
+        _state.OriginalWndProcs.erase(hwnd);
+        _state.WndProcSubclassed = false;
+        _state.OriginalWndProc = nullptr;
+        return false;
+    }
     SetLastError(0);
-
-    LONG_PTR previous = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OptiInputWndProc));
-
+    const LONG_PTR previous = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OptiInputWndProc));
     if (previous == 0 && GetLastError() != 0)
     {
-        LOG_WARN("SetWindowLongPtrW(GWLP_WNDPROC) failed hwnd:{} currentWndProc:{} lastError:{}",
-                 static_cast<void*>(hwnd), reinterpret_cast<std::uintptr_t>(currentWndProc), GetLastError());
+        RemovePropW(hwnd, WindowSubclassProperty);
+        _state.OriginalWndProcs.erase(hwnd);
         _state.WndProcSubclassed = false;
         _state.OriginalWndProc = nullptr;
         return false;
     }
 
     _state.OriginalWndProc = reinterpret_cast<WNDPROC>(previous);
+    _state.OriginalWndProcs[hwnd] = _state.OriginalWndProc;
     _state.WndProcSubclassed = true;
-
-    LOG_INFO("subclass installed hwnd:{} previousWndProc:{} optiWndProc:{}", static_cast<void*>(hwnd),
-             reinterpret_cast<std::uintptr_t>(_state.OriginalWndProc),
-             reinterpret_cast<std::uintptr_t>(OptiInputWndProc));
-
     return true;
 }
 
@@ -472,61 +494,78 @@ void ValidateWindowSubclassLocked()
 
 bool RemoveWindowSubclass(bool preserveLostChain)
 {
-    if (!_state.WndProcSubclassed || _state.InputHwnd == nullptr || _state.OriginalWndProc == nullptr)
+    const auto hwnd = _state.InputHwnd;
+    const auto original = OriginalWindowProcLocked(hwnd);
+    if (!original)
     {
-        const bool lostChainMayStillReferenceUs =
-            !_state.WndProcSubclassed && _state.InputHwnd != nullptr && _state.OriginalWndProc != nullptr;
-
-        if (lostChainMayStillReferenceUs && preserveLostChain)
-        {
-            LOG_WARN("RemoveWindowSubclass preserving original WndProc because another WndProc may still chain "
-                     "through OptiInput input:{} original:{}",
-                     static_cast<void*>(_state.InputHwnd), reinterpret_cast<std::uintptr_t>(_state.OriginalWndProc));
-            return false;
-        }
-
-        if (_state.WndProcSubclassed || _state.OriginalWndProc != nullptr)
-        {
-            LOG_DEBUG("RemoveWindowSubclass clearing stale state input:{} original:{} subclassed:{}",
-                      static_cast<void*>(_state.InputHwnd), reinterpret_cast<std::uintptr_t>(_state.OriginalWndProc),
-                      _state.WndProcSubclassed ? 1 : 0);
-        }
         _state.WndProcSubclassed = false;
         _state.OriginalWndProc = nullptr;
         return true;
     }
-
-    WNDPROC currentWndProc = nullptr;
-
-    if (TryGetWindowProc(_state.InputHwnd, &currentWndProc) && currentWndProc == OptiInputWndProc)
+    WNDPROC current = nullptr;
+    if (!TryGetWindowProc(hwnd, &current))
+        return false;
+    if (current == OptiInputWndProc)
     {
-        LOG_INFO("removing subclass input:{} restoringWndProc:{}", static_cast<void*>(_state.InputHwnd),
-                 reinterpret_cast<std::uintptr_t>(_state.OriginalWndProc));
-
         SetLastError(0);
-        const LONG_PTR previous =
-            SetWindowLongPtrW(_state.InputHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(_state.OriginalWndProc));
-
-        if (previous == 0 && GetLastError() != 0)
-        {
-            LOG_WARN("RemoveWindowSubclass restore failed input:{} lastError:{}", static_cast<void*>(_state.InputHwnd),
-                     GetLastError());
+        if (SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original)) == 0 && GetLastError() != 0)
             return false;
-        }
     }
-    else
+    else if (current != original)
     {
-        LOG_WARN("RemoveWindowSubclass did not restore because current WndProc changed input:{} current:{} opti:{}",
-                 static_cast<void*>(_state.InputHwnd), reinterpret_cast<std::uintptr_t>(currentWndProc),
-                 reinterpret_cast<std::uintptr_t>(OptiInputWndProc));
-
+        // Keep this HWND's record even when the active input window changes.
+        _state.WndProcSubclassed = false;
         if (preserveLostChain)
             return false;
+        _state.OriginalWndProc = nullptr;
+        return true;
     }
-
+    RemovePropW(hwnd, WindowSubclassProperty);
+    _state.OriginalWndProcs.erase(hwnd);
     _state.WndProcSubclassed = false;
     _state.OriginalWndProc = nullptr;
     return true;
+}
+
+bool RemoveAllWindowSubclassesLocked()
+{
+    bool removed = RemoveWindowSubclass(true);
+    for (auto it = _state.OriginalWndProcs.begin(); it != _state.OriginalWndProcs.end();)
+    {
+        const auto hwnd = it->first;
+        const auto original = it->second;
+        if (!IsWindow(hwnd) || GetPropW(hwnd, WindowSubclassProperty) != reinterpret_cast<HANDLE>(&_state))
+        {
+            it = _state.OriginalWndProcs.erase(it);
+            continue;
+        }
+        WNDPROC current = nullptr;
+        if (!TryGetWindowProc(hwnd, &current))
+        {
+            removed = false;
+            ++it;
+            continue;
+        }
+        if (current == OptiInputWndProc)
+        {
+            SetLastError(0);
+            if (SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original)) == 0 && GetLastError() != 0)
+            {
+                removed = false;
+                ++it;
+                continue;
+            }
+        }
+        else if (current != original)
+        {
+            removed = false; // A foreign procedure may still call us.
+            ++it;
+            continue;
+        }
+        RemovePropW(hwnd, WindowSubclassProperty);
+        it = _state.OriginalWndProcs.erase(it);
+    }
+    return removed && _state.OriginalWndProcs.empty();
 }
 
 bool IsInputWindow(HWND hwnd)

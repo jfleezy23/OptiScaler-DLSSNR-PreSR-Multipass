@@ -9,7 +9,7 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
     const auto& cfg = *Config::Instance();
     const auto width = native.width, height = native.height;
     const auto workWidth = work.width, workHeight = work.height;
-    const bool cropColor = frame.BeforeUpscale && (width != desc.Width || height != desc.Height);
+    const bool cropColor = width != desc.Width || height != desc.Height;
     const bool reduced = workWidth != width || workHeight != height;
     const auto modelFormat = spatial ? DXGI_FORMAT_R16G16B16A16_FLOAT : desc.Format;
     ReleaseSurfacesIfFormatChanged(modelFormat, desc.Format);
@@ -45,6 +45,7 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
             ParkNrResource(nr.outputNative);
             ParkNrResource(nr.activeColor);
             nr.passScratchFailed = false;
+            nr.outputNativeFailed = false;
 
             ParkNrResource(nr.altSurfaces.output);
             ParkNrResource(nr.altSurfaces.passScratch);
@@ -79,13 +80,13 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
         if (spatial)
         {
             nr.spatialFallback = true;
-            nr.spatialFallbackReason = "pre-SR active colour staging texture could not be allocated";
+            nr.spatialFallbackReason = "active colour staging texture could not be allocated";
             modelRunning = false;
         }
         else
         {
             nr.failed = true;
-            nr.reason = "the pre-SR active colour staging texture could not be allocated";
+            nr.reason = "the active colour staging texture could not be allocated";
             LOG_ERROR("DLSS-NR unavailable: {}", nr.reason);
         }
         return false;
@@ -116,10 +117,25 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
 
     if (reduced && !spatial && nr.colorSmall == nullptr)
         nr.colorSmall = CreateScratch(device, desc.Format, workWidth, workHeight);
+    if (reduced && !spatial && nr.colorSmall == nullptr)
+    {
+        // The model requires the working extent; the native proxy is not a valid fallback.
+        // Run honors this failure latch until explicit Retry, avoiding an allocation attempt per frame.
+        nr.failed = true;
+        nr.reason = "the Working Scale colour staging texture could not be allocated";
+        LOG_ERROR("DLSS-NR unavailable: {}", nr.reason);
+        return false;
+    }
 
     // The down-leg target is native (the answer is brought back to frame size before the resolve).
-    if (workScale > 1.0f && !spatial && nr.outputNative == nullptr)
+    if (workScale > 1.0f && !spatial && nr.outputNative == nullptr && !nr.outputNativeFailed)
+    {
         nr.outputNative = CreateScratch(device, desc.Format, width, height);
+        nr.outputNativeFailed = nr.outputNative == nullptr;
+        if (nr.outputNativeFailed)
+            LOG_WARN(
+                "DLSS-NR: optional supersample target unavailable; retaining shader resolve until resize or Retry");
+    }
 
     if (!nr.output || !nr.colorCopy || !nr.hdrCopy)
     {
@@ -143,7 +159,7 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
 
     // Prepare at most one missing layer per submission. Repeated CPU calls in the same epoch
     // cannot evaluate creation work or create another layer before the first one is submitted.
-    for (unsigned int pass = requestedPasses; pass < DlssNr::MaxPassCount; ++pass)
+    for (unsigned int pass = requestedPasses; pass < nr.modelSlotsUsed; ++pass)
     {
         nr.models[pass].RetryAfterFailure();
         nr.passCreateFailed[pass] = false;
@@ -154,11 +170,13 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
         if (nr.passCreateFailed[pass])
             break;
         bool ready = false;
-        const auto prepared = nr.models[pass].Prepare(cmdList, device, workWidth, workHeight, PassSettings(cfg, pass),
+        // Prepare may record creation work even when it returns failure or not-ready.
+        nr.modelSlotsUsed = std::max(nr.modelSlotsUsed, pass + 1);
+        const auto prepared = nr.models[pass].Prepare(cmdList, device, workWidth, workHeight, Dx12PassSettings(cfg, pass),
                                                       frame.SubmissionEpoch, &ready);
         if (prepared != NVSDK_NGX_Result_Success)
         {
-            if (spatial)
+            if (spatial && prepared != NVSDK_NGX_Result_FAIL_OutOfDate)
             {
                 nr.spatialFallback = true;
                 nr.spatialFallbackReason = "NGX rejected the packed model extent";
@@ -175,7 +193,12 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
                 if (pass == 0)
                 {
                     nr.failed = true;
-                    if (!frame.BeforeUpscale)
+                    if (prepared == NVSDK_NGX_Result_FAIL_OutOfDate)
+                    {
+                        nr.reason = "the NVIDIA driver does not support this Neural Rendering runtime; update the "
+                                    "driver before retrying";
+                    }
+                    else if (!frame.BeforeUpscale)
                     {
                         nr.reason = "the NVIDIA NGX driver could not create Neural Rendering at display resolution "
                                     "(try enabling 'Generate model before upscale' or reducing Working Scale)";
@@ -192,7 +215,7 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
             }
             return false;
         }
-        nr.builtSettings[pass] = PassSettings(cfg, pass);
+        nr.builtSettings[pass] = Dx12PassSettings(cfg, pass);
         if (!ready)
             return false;
     }
@@ -256,7 +279,7 @@ auto DlssNr_Dx12::State::TuningMatchesFeature(const Config& cfg, unsigned int re
         if (!nr.models[pass].HasFeature())
             continue;
 
-        if (nr.builtSettings[pass] != PassSettings(cfg, pass))
+        if (nr.builtSettings[pass] != Dx12PassSettings(cfg, pass))
             return false;
     }
 

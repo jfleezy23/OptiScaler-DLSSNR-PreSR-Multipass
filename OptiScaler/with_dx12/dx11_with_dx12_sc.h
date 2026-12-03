@@ -72,19 +72,19 @@ class DECLSPEC_UUID("23b064bb-482d-416c-93b1-829acedfb3d0") Dx11wDx12SC final : 
     HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData) override;
 
   private:
+    HRESULT PresentFrame(UINT syncInterval, UINT flags, bool wholePicture);
     bool _InitInteropObjects();
     bool _RequestSharedBackBuffer(UINT index);
     bool _CopyDx11BackBufferToShared(UINT index);
     bool _WaitDx11ThenDx12();
-    bool _CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index);
+    bool _CopyDx11SharedToDx12FGBackBuffer(UINT dx11Index, ComPtr<ID3D12Resource>& fgBackBuffer);
     bool _WaitForCopyQueueIdle();
     bool _WaitForCopyAllocator(UINT slot);
     void _ReleaseInteropBackBuffers();
     void _ReleaseInteropObjects();
     void _RefreshCachedSwapchainDesc();
-    UINT _GetDx11BackBufferIndexForPresent() const;
     void _AdvanceFakeBackBufferIndex();
-    bool _WaitForInteropCopyOnPresentQueue();
+    bool _WaitForInteropCopyOnPresentQueue(ID3D12CommandQueue* queue);
 
     IDXGISwapChain* _real = nullptr;
     IDXGISwapChain1* _real1 = nullptr;

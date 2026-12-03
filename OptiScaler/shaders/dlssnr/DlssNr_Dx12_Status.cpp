@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include <dlssnr/DlssNr_OwnNr.h>
 #include "DlssNr_Dx12_State.h"
 
 auto DlssNr_Dx12::State::ReportSkipOnce(const char* reason) -> void
@@ -21,6 +22,8 @@ auto DlssNr_Dx12::State::RetryAfterFailure() -> void
     ReleaseEnlarger();
     enlargementStatus.clear();
     nr.failed = false;
+    nr.outputNativeFailed = false;
+    nr.altSurfaces.outputNativeFailed = false;
     nr.reason = "";
     nr.reset = true;
     nr.spatialFallback = false;
@@ -31,13 +34,21 @@ auto DlssNr_Dx12::State::RetryAfterFailure() -> void
 auto DlssNr_Dx12::State::ConsumeControls() -> void
 {
     const auto& cfg = *Config::Instance();
-    if (!cfg.DlssNrEnabled.value_or_default() || !DlssNrUsesDlssEnlargement(cfg.DlssNrTransfer.value_or_default()) ||
-        cfg.DlssNrWorkingScale.value_or_default() >= 1.0f)
+    if (!DlssNr::OwnNrEnabled() ||
+        (!DlssNrUsesDlssEnlargement(cfg.DlssNrTransfer.value_or_default()) &&
+         !DlssNr::Superior::Enabled(cfg.DlssNrTransfer.value_or_default()) &&
+         cfg.DlssNrTransfer.value_or_default() != kDlssNrF5GuidedTransfer) ||
+        (cfg.DlssNrTransfer.value_or_default() != kDlssNrF5GuidedTransfer &&
+         cfg.DlssNrWorkingScale.value_or_default() >= 1.0f))
     {
         ReleaseEnlarger();
         enlargementStatus.clear();
     }
     const auto requested = DlssNr::ReadControlRequests();
+    // Remember UI transitions even if Off and On occurred between render calls.
+    // Reset temporal history without rebuilding the existing model features.
+    if (!DlssNr::OwnNrEnabled() || requested.historyGeneration != controls.historyGeneration)
+        nr.reset = true;
     if (requested.retryGeneration != controls.retryGeneration)
     {
         for (auto& model : nr.models)
@@ -66,10 +77,29 @@ auto DlssNr_Dx12::State::Publish() -> void
                             std::to_string(nr.spatialLayout.modelW) + "x" + std::to_string(nr.spatialLayout.modelH);
     }
     const bool hasReason = (nr.reason != nullptr && nr.reason[0] != '\0');
-    DlssNr::PublishStatus(&shader, DlssNr::Backend::Dx12,
-                          { !nr.failed && modelRunning && enlargementStatus.empty(),
-                            hasReason ? nr.reason : enlargementStatus, lastGpuTime, frames, spatialStatus,
-                            nr.spatialActive });
+    const bool f5 = Config::Instance()->DlssNrTransfer.value_or_default() == kDlssNrF5GuidedTransfer;
+    DlssNr::PublishStatus(
+        &shader, DlssNr::Backend::Dx12,
+        { !nr.failed && modelRunning &&
+              (f5 || (DlssNr::Superior::Enabled(Config::Instance()->DlssNrTransfer.value_or_default())
+                          ? superiorComposed
+                          : enlargementStatus.empty())),
+          hasReason ? nr.reason
+                    : ((f5 || (DlssNr::Superior::Enabled(Config::Instance()->DlssNrTransfer.value_or_default()) &&
+                               superiorComposed))
+                           ? std::string {}
+                           : enlargementStatus),
+          lastGpuTime, frames, spatialStatus, nr.spatialActive,
+          nr.outputNativeFailed && !nr.spatialActive &&
+              Config::Instance()->DlssNrWorkingScale.value_or_default() > 1.0f,
+          denoiseFirst.current && denoiseFirst.current->failed,
+          f5 ? enlargementStatus
+          : DlssNr::Superior::Enabled(Config::Instance()->DlssNrTransfer.value_or_default())
+              ? (enlargementStatus.empty()
+                     ? (superiorComposed ? "Superior active: private DLAA and guided NR edit reconstruction."
+                                         : "Waiting for a valid native NR frame.")
+                     : enlargementStatus)
+              : std::string {} });
 }
 
 void DlssNr_Dx12::State::EndGpuTiming(ID3D12GraphicsCommandList* cmdList)

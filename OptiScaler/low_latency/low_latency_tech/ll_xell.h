@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "low_latency_tech.h"
 
@@ -13,6 +13,8 @@ class XeLL : public LowLatencyTech
     uint64_t sleep_last_id {};
 
     xell_context_handle_t xell_context {};
+    xell_sleep_params_t last_sleep_params {};
+    bool sleep_params_valid = false;
 
     decltype(&xellDestroyContext) o_xellDestroyContext = nullptr;
     decltype(&xellSetSleepMode) o_xellSetSleepMode = nullptr;

@@ -145,7 +145,7 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
 
             vkDeviceWaitIdle(device);
 
-            State::Instance().currentFeature = nullptr;
+            State::Instance().SetCurrentFeature(nullptr);
 
             Util::DelayedDestroy(std::move(contextData->feature));
 
@@ -249,7 +249,7 @@ bool FeatureProvider_Vk::ChangeFeature(Upscaler upscaler, VkInstance instance, V
     }
 
     // if initial feature can't be inited
-    state.currentFeature = contextData->feature.get();
+    state.SetCurrentFeature(contextData->feature.get());
 
     return true;
 }

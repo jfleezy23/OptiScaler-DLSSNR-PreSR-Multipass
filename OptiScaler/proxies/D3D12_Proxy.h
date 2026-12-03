@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "SysUtils.h"
 
@@ -131,17 +131,30 @@ class D3d12Proxy
     {
         auto addr = D3D12CreateDevice_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12CreateDevice = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12CreateDevice = addr;
         return addr;
     }
 
@@ -149,17 +162,30 @@ class D3d12Proxy
     {
         auto addr = D3D12SerializeRootSignature_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12SerializeRootSignature = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12SerializeRootSignature = addr;
         return addr;
     }
 
@@ -167,17 +193,30 @@ class D3d12Proxy
     {
         auto addr = D3D12CreateRootSignatureDeserializer_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12CreateRootSignatureDeserializer = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12CreateRootSignatureDeserializer = addr;
         return addr;
     }
 
@@ -185,17 +224,30 @@ class D3d12Proxy
     {
         auto addr = D3D12SerializeVersionedRootSignature_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12SerializeVersionedRootSignature = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12SerializeVersionedRootSignature = addr;
         return addr;
     }
 
@@ -204,17 +256,30 @@ class D3d12Proxy
     {
         auto addr = D3D12CreateVersionedRootSignatureDeserializer_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12CreateVersionedRootSignatureDeserializer = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12CreateVersionedRootSignatureDeserializer = addr;
         return addr;
     }
 
@@ -222,17 +287,30 @@ class D3d12Proxy
     {
         auto addr = D3D12GetDebugInterface_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12GetDebugInterface = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12GetDebugInterface = addr;
         return addr;
     }
 
@@ -240,17 +318,30 @@ class D3d12Proxy
     {
         auto addr = D3D12EnableExperimentalFeatures_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12EnableExperimentalFeatures = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12EnableExperimentalFeatures = addr;
         return addr;
     }
 
@@ -258,17 +349,30 @@ class D3d12Proxy
     {
         auto addr = D3D12GetInterface_ForHook();
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) addr, method);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = DetourTransactionBegin();
+        if (detourResult != NO_ERROR)
+        {
+            // Busy/nested Begin owns nothing; other Begin errors can retain transaction ownership.
+            if (detourResult != ERROR_INVALID_OPERATION)
+                DetourTransactionAbort();
+            return nullptr;
+        }
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR)
+            detourResult = DetourAttach(&(PVOID&) addr, method);
+        if (detourResult == NO_ERROR)
+            detourResult = DetourTransactionCommit();
+        else
+            DetourTransactionAbort();
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook: {:X}", detourResult);
             return nullptr;
         }
 
-        //_D3D12GetInterface = addr;
+        // Only replace the cached original when we hooked that system export, not our forwarding proxy.
+        if (HookModule() == _dll)
+            _D3D12GetInterface = addr;
         return addr;
     }
 

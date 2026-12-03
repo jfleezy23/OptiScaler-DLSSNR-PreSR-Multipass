@@ -9,9 +9,12 @@
 #include <imgui/imgui_impl_dx11.h>
 #include <imgui/imgui_impl_dx12.h>
 #include <imgui/imgui_impl_win32.h>
+#include <wrl/client.h>
+
+#include <mutex>
 
 // menu
-static int const NUM_BACK_BUFFERS = 8;
+static int const NUM_BACK_BUFFERS = 16; // DXGI_MAX_SWAP_CHAIN_BUFFERS
 static int const SRV_HEAP_SIZE = 64;
 static bool _dx11Device = false;
 static bool _dx12Device = false;
@@ -21,7 +24,8 @@ static ID3D11Device* g_pd3dDevice = nullptr;
 static ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
 static ID3D11RenderTargetView* g_pd3dRenderTarget = nullptr;
 
-// for dx12
+// for dx12; ImGui borrows the device and queue until its renderer shuts down.
+// Release these explicitly so COM does not run during process exit.
 static ID3D12Device* g_pd3dDeviceParam = nullptr;
 static ID3D12DescriptorHeap* g_pd3dRtvDescHeap = nullptr;
 static ID3D12DescriptorHeap* g_pd3dSrvDescHeap = nullptr;
@@ -32,8 +36,22 @@ static ID3D12CommandAllocator* g_commandAllocators[NUM_BACK_BUFFERS] = {};
 static ID3D12Resource* g_mainRenderTargetResource[NUM_BACK_BUFFERS] = {};
 static D3D12_CPU_DESCRIPTOR_HANDLE g_mainRenderTargetDescriptor[NUM_BACK_BUFFERS] = {};
 
-// current command queue for dx12 swapchain
-static IUnknown* currentSCCommandQueue = nullptr;
+// The owning wrapper calls cleanup before releasing or resizing the chain.
+// Keep comparison tokens only: owning the swapchain here could prevent that cleanup.
+static HWND g_overlayWindow = nullptr;
+static IDXGISwapChain* g_overlaySwapchain = nullptr;
+static IUnknown* g_overlaySwapchainIdentity = nullptr;
+static ID3D12Fence* g_abandonedOverlayFence = nullptr;
+static bool g_abandonedOverlayFenceFailed = false;
+
+static std::mutex g_overlayMutex;
+static thread_local bool g_insideOverlay = false;
+
+struct OverlayCallScope
+{
+    OverlayCallScope() { g_insideOverlay = true; }
+    ~OverlayCallScope() { g_insideOverlay = false; }
+};
 
 // status
 static bool _isInited = false;
@@ -42,27 +60,52 @@ static bool _d3d12Captured = false;
 // for showing
 static bool _showRenderImGuiDebugOnce = true;
 
-static IID streamlineRiid {};
-static bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject)
+static Microsoft::WRL::ComPtr<ID3D12CommandQueue> ResolveOverlayQueue(IUnknown* object)
 {
-    if (streamlineRiid.Data1 == 0)
-    {
-        auto iidResult = IIDFromString(L"{ADEC44E2-61F0-45C3-AD9F-1B37379284FF}", &streamlineRiid);
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    if (object->QueryInterface(IID_PPV_ARGS(queue.GetAddressOf())) != S_OK || !queue)
+        return {};
 
-        if (iidResult != S_OK)
-            return false;
-    }
+    constexpr IID streamlineProxy { 0xADEC44E2, 0x61F0, 0x45C3, { 0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF } };
+    Microsoft::WRL::ComPtr<IUnknown> original;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> nativeQueue;
+    if (queue->QueryInterface(streamlineProxy, reinterpret_cast<void**>(original.GetAddressOf())) == S_OK && original &&
+        original.As(&nativeQueue) == S_OK && nativeQueue)
+        return nativeQueue;
 
-    auto qResult = pObject->QueryInterface(streamlineRiid, (void**) ppRealObject);
+    return queue;
+}
 
-    if (qResult == S_OK && *ppRealObject != nullptr)
-    {
-        LOG_INFO("{} Streamline proxy found!", functionName);
-        (*ppRealObject)->Release();
+static Microsoft::WRL::ComPtr<IUnknown> OverlayIdentity(IUnknown* object)
+{
+    Microsoft::WRL::ComPtr<IUnknown> identity;
+    if (object->QueryInterface(IID_PPV_ARGS(identity.GetAddressOf())) == S_OK)
+        return identity;
+    return {};
+}
+
+static bool SameComObject(IUnknown* first, IUnknown* second)
+{
+    if (first == second)
         return true;
-    }
+    if (!first || !second)
+        return false;
 
-    return false;
+    const auto firstIdentity = OverlayIdentity(first);
+    return firstIdentity && firstIdentity.Get() == OverlayIdentity(second).Get();
+}
+
+static bool MatchesOverlaySwapchain(IDXGISwapChain* swapchain)
+{
+    return swapchain == g_overlaySwapchain ||
+           (g_overlaySwapchainIdentity != nullptr && OverlayIdentity(swapchain).Get() == g_overlaySwapchainIdentity);
+}
+
+static void ClearOverlayOwner()
+{
+    g_overlayWindow = nullptr;
+    g_overlaySwapchain = nullptr;
+    g_overlaySwapchainIdentity = nullptr;
 }
 
 static int GetCorrectDXGIFormat(int eCurrentFormat)
@@ -86,6 +129,12 @@ static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapCh
     if (hr != S_OK)
     {
         LOG_ERROR("pSwapChain->GetDesc: {0:X}", (unsigned long) hr);
+        return;
+    }
+
+    if (sd.BufferCount == 0 || sd.BufferCount > NUM_BACK_BUFFERS)
+    {
+        LOG_ERROR("Swapchain has {} buffers, menu supports 1 to {}", sd.BufferCount, NUM_BACK_BUFFERS);
         return;
     }
 
@@ -128,12 +177,8 @@ static void CleanupRenderTargetDx12(bool clearQueue)
 
     if (clearQueue)
     {
-        if (MenuOverlayBase::IsInited() && g_pd3dDeviceParam != nullptr && g_pd3dSrvDescHeap != nullptr &&
-            ImGui::GetIO().BackendRendererUserData)
-        {
-            // std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (MenuOverlayBase::IsInited() && ImGui::GetIO().BackendRendererUserData)
             ImGui_ImplDX12_Shutdown(false);
-        }
 
         SAFE_RELEASE(g_pd3dRtvDescHeap);
         SAFE_RELEASE(g_pd3dSrvDescHeap);
@@ -145,12 +190,13 @@ static void CleanupRenderTargetDx12(bool clearQueue)
 
         SAFE_RELEASE(g_pd3dCommandList);
 
-        if (g_pd3dCommandQueue != nullptr)
-            g_pd3dCommandQueue = nullptr;
+        SAFE_RELEASE(g_pd3dCommandQueue);
+        SAFE_RELEASE(g_pd3dDeviceParam);
+        SAFE_RELEASE(g_abandonedOverlayFence);
+        g_abandonedOverlayFenceFailed = false;
+        ClearOverlayOwner();
 
         g_pd3dSrvDescHeapAlloc.Destroy();
-
-        // SAFE_RELEASE(g_pd3dDeviceParam);
 
         _dx12Device = false;
         _isInited = false;
@@ -186,11 +232,56 @@ static void CleanupRenderTargetDx11(bool shutDown)
 
     SAFE_RELEASE(g_pd3dRenderTarget);
 
-    if (g_pd3dDevice != nullptr)
-        g_pd3dDevice = nullptr;
+    if (MenuOverlayBase::IsInited() && ImGui::GetIO().BackendRendererUserData)
+        ImGui_ImplDX11_Shutdown(false);
 
+    g_pd3dDevice = nullptr;
+    g_pd3dDeviceContext = nullptr;
+    ClearOverlayOwner();
     _dx11Device = false;
     _isInited = false;
+}
+
+static bool ReleaseAbandonedOverlay()
+{
+    if (State::Instance().isShuttingDown)
+        return false;
+
+    const bool deviceRemoved = g_pd3dDeviceParam != nullptr && FAILED(g_pd3dDeviceParam->GetDeviceRemovedReason());
+    const bool windowDestroyed = g_abandonedOverlayFence != nullptr || g_abandonedOverlayFenceFailed ||
+                                 (g_overlayWindow != nullptr && !IsWindow(g_overlayWindow));
+    if (!deviceRemoved && !windowDestroyed)
+        return false;
+
+    if (_dx11Device)
+    {
+        CleanupRenderTargetDx11(false);
+        return true;
+    }
+
+    if (!deviceRemoved && g_pd3dCommandQueue != nullptr)
+    {
+        // A dead HWND proves owner loss, not GPU completion. Signal only on
+        // handoff and keep the old binding until a later Present sees completion.
+        if (g_abandonedOverlayFenceFailed)
+            return false;
+        if (g_abandonedOverlayFence == nullptr)
+        {
+            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+            if (FAILED(g_pd3dDeviceParam->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) ||
+                !fence || FAILED(g_pd3dCommandQueue->Signal(fence.Get(), 1)))
+            {
+                g_abandonedOverlayFenceFailed = true;
+                return false;
+            }
+            g_abandonedOverlayFence = fence.Detach();
+        }
+        if (g_abandonedOverlayFence->GetCompletedValue() < 1)
+            return false;
+    }
+
+    CleanupRenderTargetDx12(true);
+    return true;
 }
 
 static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
@@ -256,7 +347,7 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
     }
 }
 
-static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
+static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12CommandQueue* commandQueue, ID3D12Device* device)
 {
     bool drawMenu = false;
     IDXGISwapChain3* pSwapChain = nullptr;
@@ -273,7 +364,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
         // if (!MenuOverlayBase::IsVisible())
         //    break;
 
-        if (!_dx12Device || currentSCCommandQueue == nullptr || g_pd3dDeviceParam == nullptr)
+        if (!_dx12Device)
             break;
 
         drawMenu = true;
@@ -289,15 +380,12 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
 
     LOG_FUNC();
 
-    // Get device from swapchain
-    ID3D12Device* device = g_pd3dDeviceParam;
-
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
 
     // Generate ImGui resources
-    if (!io.BackendRendererUserData && currentSCCommandQueue != nullptr)
+    if (!io.BackendRendererUserData)
     {
         LOG_DEBUG("ImGui::GetIO().BackendRendererUserData == nullptr");
 
@@ -398,7 +486,7 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
 
         ImGui_ImplDX12_InitInfo initInfo {};
         initInfo.Device = device;
-        initInfo.CommandQueue = (ID3D12CommandQueue*) currentSCCommandQueue;
+        initInfo.CommandQueue = commandQueue;
         initInfo.NumFramesInFlight = NUM_BACK_BUFFERS;
         initInfo.RTVFormat = scDesc.BufferDesc.Format;
         initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
@@ -410,13 +498,14 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
             [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle, D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle)
         { return g_pd3dSrvDescHeapAlloc.Free(cpu_handle, gpu_handle); };
 
-        ImGui_ImplDX12_Init(&initInfo);
+        if (!ImGui_ImplDX12_Init(&initInfo))
+            CleanupRenderTargetDx12(true);
 
         pSwapChain->Release();
         return;
     }
 
-    if (_isInited && currentSCCommandQueue != nullptr)
+    if (_isInited)
     {
         // Generate render targets
         if (!g_mainRenderTargetResource[0])
@@ -440,6 +529,12 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                 ImGui::Render();
 
                 UINT backBufferIdx = pSwapChain->GetCurrentBackBufferIndex();
+                if (backBufferIdx >= NUM_BACK_BUFFERS || !g_mainRenderTargetResource[backBufferIdx] ||
+                    !g_commandAllocators[backBufferIdx])
+                {
+                    pSwapChain->Release();
+                    return;
+                }
                 ID3D12CommandAllocator* commandAllocator = g_commandAllocators[backBufferIdx];
 
                 auto result = commandAllocator->Reset();
@@ -487,13 +582,13 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
                 }
 
                 ID3D12CommandList* ppCommandLists[] = { g_pd3dCommandList };
-                ((ID3D12CommandQueue*) currentSCCommandQueue)->ExecuteCommandLists(1, ppCommandLists);
+                commandQueue->ExecuteCommandLists(1, ppCommandLists);
             }
         }
         else
         {
             if (_showRenderImGuiDebugOnce)
-                LOG_INFO("!(ImGui::GetCurrentContext() && currentSCCommandQueue && g_mainRenderTargetResource[0])");
+                LOG_INFO("!(ImGui::GetCurrentContext() && g_mainRenderTargetResource[0])");
 
             MenuOverlayBase::HideMenu();
             _showRenderImGuiDebugOnce = false;
@@ -505,16 +600,39 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain)
 
 ID3D12GraphicsCommandList* MenuOverlayDx::MenuCommandList() { return g_pd3dCommandList; }
 
-void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
+void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd, IDXGISwapChain* swapchain, bool releaseOwnedFg)
 {
-    LOG_FUNC();
+    // A native/third-party callback within overlay work must not take the
+    // same gate again or retire the state the outer call is still using.
+    if (g_insideOverlay)
+        return;
 
+    LOG_FUNC();
     auto fg = State::Instance().currentFG;
-    if (fg != nullptr && fg->FrameGenerationContext() != nullptr && fg->IsActive())
+    // Provider ownership is independent of the overlay: the menu can be disabled or target another window.
+    const bool ownsFg = hWnd == nullptr || (fg != nullptr && fg->Hwnd() == hWnd);
+    if (releaseOwnedFg && ownsFg && fg != nullptr && fg->FrameGenerationContext() != nullptr && fg->IsActive())
     {
         State::Instance().fgChanged = true;
         fg->UpdateTarget();
         fg->Deactivate();
+    }
+
+    std::scoped_lock lock(g_overlayMutex);
+    OverlayCallScope overlayCall;
+
+    // Only an explicit global request or the menu's own window can retire its render targets.
+    if (hWnd != nullptr && (g_overlayWindow != hWnd || swapchain == nullptr || !MatchesOverlaySwapchain(swapchain)))
+        return;
+
+    if (g_abandonedOverlayFence != nullptr || g_abandonedOverlayFenceFailed)
+    {
+        // The wrapper can dispose now, so its addresses can be reused. Keep
+        // only the device, queue and resources behind the retirement fence.
+        g_overlaySwapchain = nullptr;
+        g_overlaySwapchainIdentity = nullptr;
+        ReleaseAbandonedOverlay();
+        return;
     }
 
     if (_dx11Device)
@@ -526,6 +644,9 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
 void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP)
 {
+    if (g_insideOverlay)
+        return;
+
     if (!Config::Instance()->OverlayMenu.value_or_default())
     {
         MenuOverlayBase::Present();
@@ -534,73 +655,71 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     LOG_DEBUG("");
 
-    ID3D12CommandQueue* cq = nullptr;
-    ID3D11Device* device = nullptr;
-    ID3D12Device* device12 = nullptr;
+    if (pDevice == nullptr || pSwapChain == nullptr || hWnd == nullptr || State::Instance().isShuttingDown)
+        return;
 
-    // try to obtain directx objects and find the path
-    if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
+    // Serialize admission, renderer state and the last possible submission.
+    // Other swapchain presents may skip the overlay instead of waiting.
+    std::unique_lock lock(g_overlayMutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return;
+    OverlayCallScope overlayCall;
+
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> commandQueue;
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    Microsoft::WRL::ComPtr<ID3D12Device> device12;
+
+    const bool isDx11 = pDevice->QueryInterface(IID_PPV_ARGS(device.GetAddressOf())) == S_OK && device;
+    if (!isDx11)
     {
-        if (!_dx11Device)
-            LOG_DEBUG("D3D11Device captured");
-
-        _dx11Device = true;
-    }
-    else if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
-    {
-        if (!_dx12Device)
-            LOG_DEBUG("D3D12CommandQueue captured");
-
-        if (!CheckForRealObject(__FUNCTION__, pDevice, &currentSCCommandQueue))
-            currentSCCommandQueue = pDevice;
-
-        if (((ID3D12CommandQueue*) currentSCCommandQueue)->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
-        {
-            if (!_dx12Device)
-                LOG_DEBUG("D3D12Device captured");
-
-            _dx12Device = true;
-        }
+        commandQueue = ResolveOverlayQueue(pDevice);
+        if (!commandQueue || commandQueue->GetDevice(IID_PPV_ARGS(device12.GetAddressOf())) != S_OK || !device12)
+            return;
     }
 
-    // Process window handle changed, update base
-    if (MenuOverlayBase::Handle() != hWnd)
+    if (_isInited)
     {
-        LOG_DEBUG("Handle changed {:X} -> {:X}", (size_t) MenuOverlayBase::Handle(), (size_t) hWnd);
-
-        if (MenuOverlayBase::IsInited())
-            MenuOverlayBase::Shutdown();
-
-        MenuOverlayBase::Init(hWnd, isUWP);
-
-        _isInited = false;
+        const bool sameApiBinding =
+            isDx11 == _dx11Device && (isDx11 || (SameComObject(commandQueue.Get(), g_pd3dCommandQueue) &&
+                                                 SameComObject(device12.Get(), g_pd3dDeviceParam)));
+        const bool matches = g_overlayWindow == hWnd && sameApiBinding && MatchesOverlaySwapchain(pSwapChain);
+        // The fence covers previously submitted overlay work. Never enqueue
+        // another draw on an owner already scheduled for retirement.
+        if (matches ? (g_abandonedOverlayFence != nullptr || g_abandonedOverlayFenceFailed)
+                    : (!IsWindow(hWnd) || !ReleaseAbandonedOverlay()))
+            return;
     }
 
-    // Init
     if (!_isInited)
     {
-        if (_dx11Device)
+        const auto identity = OverlayIdentity(pSwapChain);
+        if (!identity)
+            return;
+
+        if (!MenuOverlayBase::IsInited() || MenuOverlayBase::Handle() != hWnd)
         {
-            CleanupRenderTargetDx11(false);
+            if (MenuOverlayBase::IsInited())
+                MenuOverlayBase::Shutdown();
+            MenuOverlayBase::Init(hWnd, isUWP);
+        }
 
-            g_pd3dDevice = device;
-
+        g_overlayWindow = hWnd;
+        g_overlaySwapchain = pSwapChain;
+        g_overlaySwapchainIdentity = identity.Get();
+        _dx11Device = isDx11;
+        _dx12Device = !isDx11;
+        _isInited = true;
+        if (isDx11)
+        {
+            g_pd3dDevice = device.Get();
             CreateRenderTargetDx11(pSwapChain);
             MenuOverlayBase::Dx11Ready();
-            _isInited = true;
         }
-        else if (_dx12Device && (g_pd3dDeviceParam != nullptr || device12 != nullptr))
+        else
         {
-            if (g_pd3dDeviceParam != nullptr && device12 == nullptr)
-                device12 = g_pd3dDeviceParam;
-
-            CleanupRenderTargetDx12(true);
-
-            g_pd3dCommandQueue = cq;
-            g_pd3dDeviceParam = device12;
-
+            g_pd3dCommandQueue = commandQueue.Detach();
+            g_pd3dDeviceParam = device12.Detach();
             MenuOverlayBase::Dx12Ready();
-            _isInited = true;
         }
     }
 
@@ -608,21 +727,11 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         ScopedSkipHeapCapture skipHeapCapture {};
 
         // Render menu
-        if (_dx11Device)
+        if (isDx11)
             RenderImGui_DX11(pSwapChain);
-        else if (_dx12Device)
-            RenderImGui_DX12(pSwapChain);
+        else
+            RenderImGui_DX12(pSwapChain, g_pd3dCommandQueue, g_pd3dDeviceParam);
     }
-
-    // release used objects
-    if (cq != nullptr)
-        cq->Release();
-
-    if (device != nullptr)
-        device->Release();
-
-    if (device12 != nullptr)
-        device12->Release();
 }
 
 void MenuOverlayDx::ApplyThemeStyle() { MenuOverlayBase::ApplyThemeStyle(); }

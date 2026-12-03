@@ -213,6 +213,9 @@ Texture2D<float4>   gOriginal : register(t2);  // resolve: the untouched frame.
 [[vk::binding(4, 0)]]
 #endif
 Texture2D<float4>   gMotion   : register(t3);  // resolve, accumulating: the game's motion vectors.
+#if defined(NR_SUPERIOR_ONLY) && !defined(VK_MODE)
+Texture2D<float4> gSuperiorLow : register(t4); // Only Transfer 11 reads the optional low-frequency field.
+#endif
 
 #ifdef VK_MODE
 [[vk::binding(5, 0)]]
@@ -237,7 +240,8 @@ float WhitePoint()
     if (gExposureMode == 1 || gExposureMode == 3)
     {
         float measured = gMotion.Load(int3(0, 0, 0)).r;
-        if (isfinite(measured) && measured > 1e-8)
+        // A zero/tiny auto-meter result is a valid dark frame, not an invalid reciprocal exposure.
+        if (isfinite(measured) && (gExposureMode == 3 ? measured >= 0.0 : measured > 1e-8))
         {
         base = gExposureMode == 1 ? gPreExposure / measured : measured;
         float trim = gExposureTrim;
@@ -442,7 +446,72 @@ float3 CubeScaleResidual(float3 P, float3 T)
 
 #include "dlssnr_resize.hlsli"
 
+#if defined(NR_SUPERIOR_ONLY) && !defined(VK_MODE)
+#include "dlssnr_superior_resolve.hlsli"
+#endif
+
 groupshared float4 gExposureReduce[64];
+
+#ifndef VK_MODE
+static const float kNvGuideRangeSigma = 0.015;
+float3 NvOkLab(float3 rgb)
+{
+    const float3x3 rgb_to_lms = { 0.4122214708, 0.5363325363, 0.0514459929,
+                                  0.2119034982, 0.6806995451, 0.1073969566,
+                                  0.0883024619, 0.2817188376, 0.6299787005 };
+    const float3x3 lms_to_lab = { 0.2104542553, 0.7936177850, -0.0040720468,
+                                  1.9779984951, -2.4285922050, 0.4505937099,
+                                  0.0259040371, 0.7827717662, -0.8086757660 };
+    return mul(lms_to_lab, pow(max(mul(rgb_to_lms, saturate(rgb)), 1e-12), 1.0 / 3.0));
+}
+
+float3 F5GuidedResidualModel(float3 fullProxy, float2 uv, float3 rawGuide)
+{
+    uint gridW, gridH, srcW, srcH;
+    gModel.GetDimensions(gridW, gridH);
+    gSource.GetDimensions(srcW, srcH);
+
+    const float2 grid = float2(gridW, gridH);
+    const float2 p = uv * grid - 0.5;
+    const int2 i0 = (int2) floor(p);
+    const float2 f = p - (float2) i0;
+    // Bilinear up-leg only: the model's answer on the proxy's own grid (see above for SGSR1).
+    const bool guided = gridW == srcW && gridH == srcH;
+    // The frame's own proxy, stored the way the taps are, to compare against.
+    const float3 guide = rawGuide;
+    const float invRange2 = 1.0 / (kNvGuideRangeSigma * kNvGuideRangeSigma);
+    float3 residual = float3(0.0, 0.0, 0.0);
+    float weightSum = 0.0;
+
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        const int2 tap = int2(k & 1, k >> 1);
+        const int2 texel = clamp(i0 + tap, int2(0, 0), int2(gridW - 1, gridH - 1));
+        const float2 tapUv = ((float2) texel + 0.5) / grid;
+        const float4 a4 = gSource.SampleLevel(gLinear, tapUv, 0);
+        const float4 b4 = gModel.SampleLevel(gLinear, tapUv, 0);
+        if (!all(isfinite(a4.rgb)) || !all(isfinite(b4.rgb))) continue;
+        const float3 la = NvOkLab(gPassthrough != 0 ? a4.rgb : SrgbToLinear(a4.rgb));
+        const float3 lb = NvOkLab(gPassthrough != 0 ? b4.rgb : SrgbToLinear(b4.rgb));
+        const float ratio = clamp(log(max(lb.x, 0.1)) - log(max(la.x, 0.1)), -2.0, 2.0) * saturate(10.0 * la.x);
+        // The bilinear weight times the range weight. The 1e-6 floor turns it back into the plain bilinear blend
+        // where no texel is close (all range weights below it), without a second accumulator.
+        // The stored passthrough guide stays unclipped; encoded proxy taps are bounded. Nonfinite taps were skipped.
+        const float3 colourDelta = (gPassthrough != 0 ? a4.rgb : saturate(a4.rgb)) - guide;
+        const float range = guided ? exp(-0.5 * dot(colourDelta, colourDelta) * (1.0 / 3.0) * invRange2) + 1e-6 : 1.0;
+        const float weight = (tap.x != 0 ? f.x : 1.0 - f.x) * (tap.y != 0 ? f.y : 1.0 - f.y) * range;
+        residual += weight * float3(ratio, lb.y - la.y, lb.z - la.z);
+        weightSum += weight;
+    }
+
+    if (!(weightSum > 1e-12) || !all(isfinite(guide))) return fullProxy;
+    residual /= weightSum;
+    const float3 lab = NvOkLab(fullProxy);
+    const float L = saturate(lab.x * exp(residual.x));
+    return saturate(FromOkLab(float3(L, lab.y + residual.y, lab.z + residual.z)));
+}
+
+#endif
 
 [numthreads(8, 8, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
@@ -587,7 +656,8 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         if (lane == 0u)
         {
             float white = preExposure * meteredSceneLuma * (0.82 / 0.18);
-            gTarget[uint2(0, 0)] = float4(isfinite(white) && white > 1e-8 ? white : 1.0, 0, 0, 1);
+            // Keep valid black measurements; WhitePoint applies the existing minimum white level.
+            gTarget[uint2(0, 0)] = float4(isfinite(white) && white >= 0.0 ? white : 1.0, 0, 0, 1);
         }
         return;
     }
@@ -598,6 +668,16 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     // Normalised, so the source may be any size relative to this dispatch.
     float2 uv = (float2(id.xy) + 0.5) / float2(gWidth, gHeight);
 
+    if (gMode == 13)
+    {
+        // Pointwise source-sampling clone. Offsets are jitter displacement in stored MV units;
+        // keep configured vector scales and source allocation/active region unchanged.
+        float2 mv = gSource.Load(int3(id.xy, 0)).xy;
+        mv = gReserved != 0 ? float2(0, 0) : mv - float2(gWhitePoint, gMaxRatio);
+        gTarget[id.xy] = float4(all(isfinite(mv)) ? mv : float2(0, 0), 0, 1);
+        return;
+    }
+
     // Experimental private-DLSS carrier, not an ordinary colour image. Neutral 0.5 encodes zero;
     // values below it carry darkening. A reversible signed compression avoids clipping negative
     // edits at the DLSS input. Scale small linear-light edits up before storing them in FP16;
@@ -607,6 +687,20 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         gTarget[id.xy] = float4(NrEncodeResizeField(NrPairedResizeField(int2(id.xy), int2(gWidth, gHeight))), 1);
         return;
     }
+#if defined(NR_SUPERIOR_ONLY) && !defined(VK_MODE)
+    if (gMode == 14)
+    {
+        const float3 edit = SanitizeFinite3(gModel.Load(int3(id.xy, 0)).rgb -
+                                            gSource.Load(int3(id.xy, 0)).rgb, 0.0);
+        gTarget[id.xy] = float4(clamp(0.5 + edit, -1.0, 2.0), 1.0);
+        return;
+    }
+    if (gMode == 15)
+    {
+        gTarget[id.xy] = float4(SanitizeFinite3(gSource.Load(int3(id.xy, 0)).rgb, 0.5) - 0.5, 1.0);
+        return;
+    }
+#endif
     if (gMode == 9)
     {
         float3 source = gSource.Load(int3(id.xy, 0)).rgb;
@@ -619,12 +713,14 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     if (gMode == 10)
     {
         // Mode-local fields: guide active sizes/origins, and motion-to-working-pixel scale.
-        uint2 dp = min(uint2(uv * uint2(gGuideWidth, gGuideHeight)),
-                       uint2(gGuideWidth, gGuideHeight) - 1) + uint2(gDebugView, gCompareMode);
+        float2 guideUv = uv + float2(gCompareSplit, gCompareZoom);
+        int2 dp = int2(clamp(floor(guideUv * uint2(gGuideWidth, gGuideHeight)),
+                             float2(0, 0), float2(gGuideWidth, gGuideHeight) - 1)) + int2(gDebugView, gCompareMode);
         uint2 size = uint2(gTransferStrength, gColourStrength);
-        uint2 mp = min(uint2(uv * size), size - 1) + uint2(gCompareSwap, gTransfer);
+        int2 mp = int2(clamp(floor(guideUv * size), float2(0, 0), float2(size) - 1)) + int2(gCompareSwap, gTransfer);
         float z = gSource.Load(int3(dp, 0)).r;
         float2 mv = gModel.Load(int3(mp, 0)).xy * float2(gMvScaleX, gMvScaleY);
+        mv -= float2(gWhitePoint, gMaxRatio); // Mode10 offsets are decoded private-input pixels.
         gTarget[id.xy] = float4(isfinite(z) ? z : 0.0, 0, 0, 1);
         gKeep[id.xy] = float4(all(isfinite(mv)) ? mv : float2(0, 0), 0, 1);
         return;
@@ -849,6 +945,20 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     uint proxyW, proxyH;
     gSource.GetDimensions(proxyW, proxyH);
     const bool modelRanSmall = proxyW != gWidth || proxyH != gHeight;
+#if defined(NR_SUPERIOR_ONLY) && !defined(VK_MODE)
+    if (gTransfer == 11)
+    {
+        const float3 nativeLinear = gPassthrough != 0 ? max(original, 0.0)
+            : (gReversibleMode == 0 ? saturate(SoftKnee(original))
+               : gReversibleMode >= 3 ? HybridEncode(original) : NeutwoEncode(original));
+        const float3 nativeEncoded = gPassthrough != 0 ? nativeLinear : LinearToSrgb(nativeLinear);
+        const float3 editEncoded = NrSuperiorGuidedEdit(cmpUv, nativeEncoded);
+        proxy = nativeLinear;
+        model = gPassthrough != 0 ? nativeEncoded + editEncoded : SrgbToLinear(nativeEncoded + editEncoded);
+        modelDirect = model;
+        proxyLuma = dot(proxy, kLuma);
+    }
+#endif
     if ((gTransfer == 3 || gTransfer == 4) && (proxyW < gWidth || proxyH < gHeight))
     {
         proxy = gPassthrough != 0 ? saturate(original)
@@ -882,7 +992,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     // Rebuild the full-resolution proxy and add only the upsampled model difference.
     // Skip ordinary matched residual at native resolution to preserve Classic's exact arithmetic.
     // Residual transfer and cube scaling are adapted from hhkbble's multi-pass contribution.
-    if ((gTransfer == 1 && modelRanSmall) || gTransfer == 2)
+    bool f5Guided = false;
+#ifndef VK_MODE
+    f5Guided = gTransfer == 12 && modelRanSmall;
+#endif
+    if ((gTransfer == 1 && modelRanSmall) || gTransfer == 2 || f5Guided)
     {
         // Match the encode's curve, passthrough and saturation before cube-scaling the residual.
         // An out-of-range reconstructed proxy would collapse the residual scale to zero.
@@ -896,7 +1010,16 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
 
         // At the same rate there is no residual to carry: the model's own picture is already at the
         // frame's resolution, and P + (m - p) collapses to m exactly.
-        model = CubeScaleResidual(fullProxy, fullProxy + edit);
+#ifndef VK_MODE
+        [branch] if (f5Guided)
+        {
+            const float3 rawGuide = gPassthrough != 0 ? max(original, 0.0) : LinearToSrgb(fullProxy);
+            model = F5GuidedResidualModel(fullProxy, cmpUv, rawGuide);
+            modelDirect = model;
+        }
+        else
+#endif
+            model = CubeScaleResidual(fullProxy, fullProxy + edit);
         if (gTransfer == 2) modelDirect = model;
     }
 
@@ -917,7 +1040,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         if (originalLuma < proxyLuma)
         {
             // Below what the proxy showed: the frame's own luminance is the target.
-            ratio = originalLuma / max(proxyLuma, 1e-6);
+            // For nonnegative originals this branch proves proxyLuma > 0. An absolute floor
+            // makes the lower-side ratio jump away from 1 at a near-black branch boundary.
+            // Retain the legacy handling of negative originals used by other input routes.
+            ratio = originalLuma >= 0.0 ? SanitizeFinite(originalLuma / proxyLuma, 0.0)
+                                       : originalLuma / max(proxyLuma, 1e-6);
         }
         else
         {

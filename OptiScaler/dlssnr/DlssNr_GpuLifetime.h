@@ -23,6 +23,21 @@ class GpuLifetime
     void Record(ID3D12GraphicsCommandList* commands);
     // The probe retains the captured tracker state; discarded work never satisfies it.
     std::function<bool()> CompletionProbe(ID3D12GraphicsCommandList* commands);
+    // Nonblocking CPU snapshot prerequisite for the exact original execution.
+    // A replay can replace readback bytes even when all GPU work has completed.
+    // Caller must exclude submission preparation through its immediate CPU copy
+    // and retain distinct writer/reader resources until their full lifetimes end.
+    std::function<bool()> SingleSubmissionCompletionProbe(ID3D12GraphicsCommandList* commands);
+    // Exact current recording before its first submission. Requires an armed
+    // destruction watch; never retains or dereferences the command-list object.
+    std::function<bool()> UnsubmittedRecordingProbe(ID3D12GraphicsCommandList* commands);
+    // An immutable writer snapshot also needs its exact recording closed: GPU
+    // completion alone cannot prevent a later replay from overwriting the data.
+    // This is not a recycling proof for storage with separate consumer readers.
+    std::function<bool()> StableCompletionProbe(ID3D12GraphicsCommandList* commands);
+    // Captures the exact recording, not another generation left on the same tracker.
+    // A null queue requires actual GPU completion; otherwise submitted work must be ordered on that queue.
+    std::function<bool(ID3D12CommandQueue*)> OrderingProbe(ID3D12GraphicsCommandList* commands);
     // One reusable monotonic fence per queue; aliases are normalized at every notification.
     // Capture before the real ExecuteCommandLists; complete after it, including on replay.
     GpuSubmission BeginSubmission(UINT count, ID3D12CommandList* const* lists);
@@ -40,8 +55,14 @@ class GpuLifetime
     bool HasOpenRecording(ID3D12CommandList* commands);
     void Retire(std::function<void()> destroy);
     void Collect();
+    // Collect ready retirements and report whether any still need polling.
+    // Live recordings alone do not keep the retirement poll active.
+    bool CollectRetired();
     // All captured executions completed; recordings may still be replayable.
     bool GpuComplete();
+    // Consumption only: all captured submissions are ordered on this exact queue.
+    // Does not close replayable recordings or authorize resource recycling.
+    bool OrderedOn(ID3D12CommandQueue* queue);
     bool Idle();
     // Retired owners only: completed submissions can no longer be replayed by this owner.
     // Unsubmitted recordings and failed/removed-device fences remain unresolved.

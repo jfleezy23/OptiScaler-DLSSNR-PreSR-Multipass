@@ -6,6 +6,10 @@
 class FeatureProvider_Dx12
 {
   public:
+    static bool KeepNvidiaBackend(Upscaler upscaler);
+    static void ClearCompletedBackendRequest();
+    static void ReleaseCreateParameters(ContextData<IFeature_Dx12>* contextData);
+    static void FinishBackendChange(UINT handleId, ContextData<IFeature_Dx12>* contextData);
     static bool GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NGX_Parameter* parameters,
                            std::unique_ptr<IFeature_Dx12>* feature);
 

@@ -33,16 +33,15 @@ void DLSSDFeature::ProcessEvaluateParams(NVSDK_NGX_Parameter* InParameters)
 void DLSSDFeature::ProcessInitParams(NVSDK_NGX_Parameter* InParameters)
 {
     // Create flags -----------------------------
-    unsigned int featureFlags = 0;
+    // NVIDIA RR requires HDR scene input independently of the monitor/output colour space.
+    // Keep the generic SR override and composition bookkeeping unchanged; it cannot make native RR accept LDR.
+    unsigned int featureFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
 
     if (DepthInverted())
         featureFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
 
     if (AutoExposure())
         featureFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
-
-    if (IsHdr())
-        featureFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
 
     if (JitteredMV())
         featureFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
@@ -195,7 +194,7 @@ void DLSSDFeature::ProcessInitParams(NVSDK_NGX_Parameter* InParameters)
         }
         else
         {
-            if (State::Instance().dlssPresetsOverriddenExternally)
+            if (State::Instance().dlssdPresetsOverriddenExternally)
             {
                 InParameters->Set("RayReconstruction.Hint.Render.Preset.DLAA",
                                   State::Instance().dlssdRenderPresetExternal);

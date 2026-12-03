@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include <hooks/FgGpuTimeSource.h>
 #include <dlssnr/DlssNr.h>
 #include "FG_Hooks.h"
 #include <Config.h>
@@ -1142,21 +1143,34 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
 
     if (fg != nullptr && willPresent && fg->IsActive() && !fg->IsPaused())
     {
-        if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
+        std::optional<double> upscalerTimeOpt {};
+        State::Instance().WithCurrentFeature([&](IFeature* currentFeature)
         {
-            std::optional<double> upscalerTimeOpt {};
+            if (!currentFeature)
+                return;
 
-            if (state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 && state.currentD3D11Device != nullptr)
+            // The argument must match the feature, not the swapchain: a native D3D12 feature on a Dx11wDx12
+            // swapchain (Metro Redux) needs the D3D12 queue.
+            namespace gts = FgGpuTimeSource;
+            const auto kind = gts::Classify(currentFeature->Api() == API::DX11, currentFeature->Api() == API::DX12,
+                                            currentFeature->IsWithDx12());
+            const bool hasD3D11Device =
+                state.currentD3D11Device != nullptr &&
+                (kind == gts::FeatureKind::Dx11 || state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12);
+            const auto source = gts::Resolve(kind, hasD3D11Device, state.currentCommandQueue != nullptr);
+
+            if (source == gts::Source::D3D11Context)
             {
                 ID3D11DeviceContext* context = nullptr;
                 state.currentD3D11Device->GetImmediateContext(&context);
 
-                if (upscalerTimeOpt = currentFeature->ReadUpscalerTime(context); upscalerTimeOpt.has_value())
+                if (context && (upscalerTimeOpt = currentFeature->ReadUpscalerTime(context)))
                     currentFeature->ReadDetailedGpuTimes(context, State::Instance().detailedGpuTimes);
 
-                context->Release();
+                if (context)
+                    context->Release();
             }
-            else if (state.swapchainInteropApi == SwapchainInteropApi::None && state.currentCommandQueue != nullptr)
+            else if (source == gts::Source::D3D12Queue)
             {
                 if (upscalerTimeOpt = currentFeature->ReadUpscalerTime(state.currentCommandQueue);
                     upscalerTimeOpt.has_value())
@@ -1164,18 +1178,18 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
                     currentFeature->ReadDetailedGpuTimes(state.currentCommandQueue, state.detailedGpuTimes);
                 }
             }
+        });
 
-            if (upscalerTimeOpt.has_value())
+        if (upscalerTimeOpt.has_value())
+        {
+            auto upscalerTime = upscalerTimeOpt.value();
+            // filter out possibly wrong measured high values
+            if (upscalerTime < 100.0)
             {
-                auto upscalerTime = upscalerTimeOpt.value();
-                // filter out possibly wrong measured high values
-                if (upscalerTime < 100.0)
-                {
-                    State::Instance().frameTimeMutex.lock();
-                    State::Instance().upscaleTimes.push_back(upscalerTime);
-                    State::Instance().upscaleTimes.pop_front();
-                    State::Instance().frameTimeMutex.unlock();
-                }
+                State::Instance().frameTimeMutex.lock();
+                State::Instance().upscaleTimes.push_back(upscalerTime);
+                State::Instance().upscaleTimes.pop_front();
+                State::Instance().frameTimeMutex.unlock();
             }
         }
     }
@@ -1320,7 +1334,7 @@ HRESULT FGHooks::FGPresent(IDXGISwapChain* This, UINT SyncInterval, UINT Flags,
     if (willPresent && !state.reflexLimitsFps && state.activeFgOutput != FGOutput::NoFG &&
         !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
     {
-        FrameLimit::sleep(fg != nullptr ? fg->IsActive() && !fg->IsPaused() : false);
+        FrameLimit::sleep(fg != nullptr && fg->IsGenerating() && !fg->IsPassthrough());
     }
 
     if ((config->SimulateWaitableObject.value_or_default() ||

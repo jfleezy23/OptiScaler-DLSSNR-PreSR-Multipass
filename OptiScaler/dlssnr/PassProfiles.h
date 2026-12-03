@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include <Config.h>
 #include "DlssNr_ModelParameters.h"
+#include "DlssNr_Fp8Trial.h"
 #include <algorithm>
 #include <cmath>
 
@@ -36,5 +37,11 @@ inline ModelSettings PassSettings(const Config& cfg, unsigned int pass)
     result.localTone = bounded(result.localTone, pass == 0 ? 1.0f : 0.0f, 0.0f);
     result.skinStructure = bounded(result.skinStructure, -1.0f, -1.0f);
     return result;
+}
+inline ModelSettings Dx12PassSettings(const Config& cfg, unsigned int pass)
+{
+    auto settings = PassSettings(cfg, pass);
+    settings.fp8TwoPass = pass == 0 && cfg.DlssNrPasses.value_or_default() == 1 && Fp8::SelectedAtStartup();
+    return settings;
 }
 } // namespace DlssNr::Profiles

@@ -893,7 +893,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature1(VkDevice InDevice
         ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
         if (deviceContext->Init(vkInstance, vkPD, InDevice, InCmdList, vkGIPA, vkGDPA, InParameters))
         {
-            State::Instance().currentFeature = deviceContext;
+            State::Instance().SetCurrentFeature(deviceContext);
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             evalCounter = 0;
 
@@ -966,8 +966,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle*
 
     if (auto deviceContext = VkContexts[handleId].feature.get(); deviceContext)
     {
-        if (deviceContext == State::Instance().currentFeature)
-            State::Instance().currentFeature = nullptr;
+        State::Instance().ClearCurrentFeature(deviceContext);
 
         vkDeviceWaitIdle(vkDevice);
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1064,11 +1063,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     }
 
     deviceContext = VkContexts[handleId].feature.get();
-    state.currentFeature = deviceContext;
+    const auto menuEpoch = state.SetCurrentFeature(deviceContext);
 
     UpscalerTimeVk::UpscaleStart(InCmdList);
 
     auto upscaleResult = deviceContext->Evaluate(InCmdList, InParameters);
+    state.RefreshCurrentFeatureMenu(deviceContext, menuEpoch);
 
     if (!upscaleResult)
         ImGui::InsertNotification({ ImGuiToastType::Error, 10000, "Upscaler failed to run!" });
@@ -1093,14 +1093,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown(void)
     // Release feature-owned shaders/model resources while the Vulkan device and NGX are alive.
     if (vkDevice != VK_NULL_HANDLE)
         vkDeviceWaitIdle(vkDevice);
-    State::Instance().currentFeature = nullptr;
+    State::Instance().SetCurrentFeature(nullptr);
     VkContexts.clear();
 
     vkInstance = nullptr;
     vkPD = nullptr;
     vkDevice = nullptr;
 
-    State::Instance().currentFeature = nullptr;
+    State::Instance().SetCurrentFeature(nullptr);
 
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsVulkanInited() &&
         NVNGXProxy::VULKAN_Shutdown() != nullptr)
@@ -1127,13 +1127,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown1(VkDevice InDevice)
 
     if (InDevice != VK_NULL_HANDLE)
         vkDeviceWaitIdle(InDevice);
-    State::Instance().currentFeature = nullptr;
+    State::Instance().SetCurrentFeature(nullptr);
     VkContexts.clear();
 
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::IsVulkanInited() &&
         NVNGXProxy::VULKAN_Shutdown1() != nullptr)
     {
-        auto result = NVNGXProxy::VULKAN_Shutdown1()(InDevice);
+        unsigned int remaining = 0;
+        auto result = NVNGXProxy::VULKAN_Shutdown1()(InDevice, &remaining);
         NVNGXProxy::SetVulkanInited(false);
     }
 

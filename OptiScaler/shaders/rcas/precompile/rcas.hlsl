@@ -18,13 +18,14 @@ cbuffer Params : register(b0)
     int MotionHeight;
     
     float MotionSharpness;
-    float MotionTextureScale;
+    float MotionTextureScaleX;
     float MvScaleX;
     float MvScaleY;
     float Threshold;
     float ScaleLimit;
     int DisplayWidth;
     int DisplayHeight;
+    float MotionTextureScaleY;
 };
 
 #ifdef VK_MODE
@@ -67,12 +68,11 @@ void CSMain(uint3 DTid : SV_DispatchThreadID)
         }
         else
         {
-            mvCoord = int2(pixel * MotionTextureScale);
+            mvCoord = int2(pixel * float2(MotionTextureScaleX, MotionTextureScaleY));
         }
 
         // Clamp motion texture reads to valid range
-        mvCoord.x = clamp(mvCoord.x, 0, maxPixel.x);
-        mvCoord.y = clamp(mvCoord.y, 0, maxPixel.y);
+        mvCoord = clamp(mvCoord, int2(0, 0), int2(MotionWidth, MotionHeight) - 1);
 
         mv = Motion.Load(int3(mvCoord, 0)).rg;
 

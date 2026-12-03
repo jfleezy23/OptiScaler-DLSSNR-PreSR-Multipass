@@ -1,4 +1,5 @@
 ﻿#include <pch.h>
+#include <dlssnr/DlssNr_OwnNr.h>
 #include "IFeature_Dx11wDx12.h"
 #include "NgxOptionalDx12Inputs.h"
 
@@ -294,7 +295,14 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
 {
     LOG_FUNC();
 
-    if (!IsInited())
+    const auto presentationGeneration = DlssNr::Dx11FinishedPresentationGeneration();
+    const auto boundary = DlssNr::Dx11FinishedEvaluationBoundary();
+    const auto& state = State::Instance();
+    auto* presentation = state.currentWrappedSwapchain;
+    if (dx12Feature)
+        dx12Feature->BeginDx11Finished();
+
+    if (!IsInited() || Dx12SubmissionFenceLost)
         return false;
 
     ID3D11DeviceContext4* dc;
@@ -409,6 +417,7 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
     bool dx12EvalResult = false;
     bool commandListRecording = false;
     bool commandListExecuted = false;
+    uint64_t dx11FinishedSubmission = 0;
     do
     {
         if (!ProcessDx11Textures(InParameters))
@@ -433,7 +442,7 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
                               Config::Instance()->DisableReactiveMask.value_or(false));
 
         LOG_DEBUG("Dispatch!!");
-        dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters, Dx12CommandQueue, _frameCount);
+        dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters, Dx12CommandQueue, _frameCount, false, true);
 
         // DLSS 5 Neural Rendering rides the bridge: at this moment the block carries the D3D12 copies
         // of every input, the list is still recording, and the model's edit lands on the D3D12 output
@@ -445,7 +454,7 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         {
             reportedNrOffer = true;
             LOG_INFO("DLSS-NR: the D3D11 bridge reached the hand-off (upscale ok: {}, enabled: {})", dx12EvalResult,
-                     Config::Instance()->DlssNrEnabled.value_or_default());
+                     DlssNr::OwnNrEnabled());
         }
 
     } while (false);
@@ -487,11 +496,13 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
         if (result != S_OK)
         {
             LOG_ERROR("Dx12CommandQueue Signal failed for feature fence {}: {:X}", fenceValue, (UINT) result);
+            Dx12SubmissionFenceLost = true; // The submitted allocator no longer has a proved reuse point.
             dx12EvalResult = false;
         }
         else
         {
             Dx12CommandAllocatorFenceValue[frame] = fenceValue;
+            dx11FinishedSubmission = fenceValue;
         }
     }
 
@@ -512,6 +523,10 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
 
     } while (false);
 
+    dx12Feature->CompleteDx11Finished(cmdList, Dx12CommandQueue, Dx12Fence, dx11FinishedSubmission, commandListExecuted,
+                                      evalResult && presentation == state.currentWrappedSwapchain ? presentation
+                                                                                                  : nullptr,
+                                      Dx11Device, presentationGeneration, boundary);
     if (evalResult)
         _frameCount++;
     else

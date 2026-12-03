@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "DlssNr_CompatibilityRuntime.h"
+#include "DlssNr_Fp8Trial.h"
 #include <Config.h>
 #include <State.h>
 #include <Util.h>
@@ -41,10 +42,10 @@ std::vector<std::filesystem::path> CompatibilityRuntime::CandidatePaths()
 }
 
 std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::TryOpen(const std::filesystem::path& candidate,
-                                                                    ID3D12Device* device)
+                                                                    ID3D12Device* device, bool fp8)
 {
     return Open(candidate, device, NVNGXProxy::D3D12_GetCapabilityParameters(), NVNGXProxy::D3D12_DestroyParameters(),
-                State::Instance().NVNGX_ApplicationDataPath);
+                State::Instance().NVNGX_ApplicationDataPath, fp8 ? &Fp8::WrapNvapi : nullptr);
 }
 
 std::shared_ptr<CompatibilityRuntime> CompatibilityRuntime::TryOpen(ID3D12Device* device)

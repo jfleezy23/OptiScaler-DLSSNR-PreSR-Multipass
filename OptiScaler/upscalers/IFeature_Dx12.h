@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include <d3d12.h>
+#include <mutex>
 #include "IFeature.h"
 
 #include "SysUtils.h"
@@ -18,6 +19,12 @@ class IFeature_Dx12 : public virtual IFeature
   protected:
     ID3D12Device* Device = nullptr;
     static inline std::unique_ptr<Menu_Dx12> Imgui = nullptr;
+    static inline std::unique_ptr<Menu_Dx12> RetiredImgui = nullptr;
+    static inline std::recursive_mutex ImguiMutex;
+    static inline unsigned int LiveFeatures = 0;
+    static void CollectImgui();
+    static void RetireImgui();
+    void RenderImgui(ID3D12GraphicsCommandList* commands, ID3D12Resource* output);
     std::unique_ptr<OS_Dx12> OutputScaler = nullptr;
     std::unique_ptr<RCAS_Dx12> RCAS = nullptr;
     std::unique_ptr<Bias_Dx12> Bias = nullptr;
@@ -37,7 +44,11 @@ class IFeature_Dx12 : public virtual IFeature
     bool Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);
     bool Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters,
                   ID3D12CommandQueue* timingQueue = nullptr, uint64_t submissionEpoch = 0,
-                  bool sourceRayReconstruction = false);
+                  bool sourceRayReconstruction = false, bool dx11Bridge = false);
+    void BeginDx11Finished();
+    void CompleteDx11Finished(ID3D12GraphicsCommandList* commands, ID3D12CommandQueue* queue, ID3D12Fence* fence,
+                              uint64_t value, bool executed, IDXGISwapChain* presentation, IUnknown* device,
+                              uint64_t presentationGeneration, uint64_t boundary);
 
     API Api() const override { return API::DX12; }
     std::optional<double> ReadUpscalerTime(void* commandQueue) override;
@@ -47,4 +58,5 @@ class IFeature_Dx12 : public virtual IFeature
 
     ~IFeature_Dx12();
     void RetireNeuralRendering();
+    void ResetAbortedNeuralRenderingHistory();
 };

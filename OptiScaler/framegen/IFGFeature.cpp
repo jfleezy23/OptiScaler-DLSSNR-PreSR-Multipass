@@ -249,6 +249,8 @@ bool IFGFeature::IsActive() { return _isActive || _waitingNewFrameData; }
 
 bool IFGFeature::IsPaused() { return _targetFrame != 0 && _targetFrame >= _frameCount; }
 
+bool IFGFeature::IsGenerating() { return _isActive && !_waitingNewFrameData && !IsPaused(); }
+
 bool IFGFeature::IsDispatched() { return _lastDispatchedFrame == _frameCount; }
 
 bool IFGFeature::IsLowResMV() { return !_constants.flags[FG_Flags::DisplayResolutionMVs]; }
